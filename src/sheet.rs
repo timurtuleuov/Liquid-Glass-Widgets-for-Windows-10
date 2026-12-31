@@ -22,6 +22,10 @@ impl Sheet {
     pub fn new(glass: Widget, soft: f32) -> Self {
         Self { glass, behind: Frame::default(), area: rect(0, 0, 0, 0), raw: vec![], open: false, show: 0., soft, lenses: HashMap::new(), base: (vec![], vec![]) }
     }
+    /// The colour of what is behind, for marks on the glass.
+    pub fn tint(&self) -> u32 {
+        lens::tint(&self.behind.px, self.glass.lens.bright)
+    }
     pub fn hidden(&self) -> bool {
         self.show == 0.
     }
@@ -144,7 +148,7 @@ impl Sheet {
             self.glass.layer = layer;
             let b = self.glass.body();
             let src = self.behind.crop(POINT { x: b.left, y: b.top }, b.right - b.left, b.bottom - b.top);
-            let c = self.glass.cast(src);
+            let c = self.glass.cast(&src);
             lay(&mut self.lenses, still, c.w, c.pixels(), s, light);
             self.base = (still.to_vec(), c.pixels().to_vec());
         }
@@ -218,9 +222,9 @@ fn lay(lenses: &mut HashMap<(i32, i32), Lens>, beads: &[Bead], w: i32, out: &mut
         (lens.lift, lens.bright) = (*lift, light);
         let from = (((y + MARGIN) * s).round() as i32 * w + ((x + MARGIN) * s).round() as i32) as usize;
         let row = |j: i32| from + (j * w) as usize..from + (j * w + lens.w) as usize;
-        let mut src: Vec<u32> = (0..lens.h).flat_map(|j| out[row(j)].iter().copied()).collect();
+        let src: Vec<u32> = (0..lens.h).flat_map(|j| out[row(j)].iter().copied()).collect();
         let mut bead = vec![0; src.len()];
-        lens.shade(&mut src, &vec![0; bead.len()], &mut bead);
+        lens.shade(&src, &vec![0; bead.len()], &mut bead);
         for (j, line) in bead.chunks(lens.w as usize).enumerate() {
             for (o, &p) in out[row(j as i32)].iter_mut().zip(line) {
                 *o = lens::over(p, *o);
@@ -258,6 +262,7 @@ fn mist(px: &[u32], w: usize, h: usize, r: usize) -> Vec<u32> {
 }
 #[test]
 fn mist_keeps_colour() {
+    assert!(mist(&[], 0, 0, 9).is_empty());
     let flat = mist(&[0x336699; 35 * 21], 35, 21, 9);
     assert_eq!(flat.len(), 35 * 21);
     assert!(flat.iter().all(|&p| p == 0x336699));

@@ -1,5 +1,6 @@
 //! Widget content: GDI+ vector drawing into a premultiplied layer, in logical px.
 use super::*;
+use lists::Click;
 use shell::Net;
 const PARGB: i32 = 0x000E_200B;
 const WHITE: u32 = 0xffffffff;
@@ -10,7 +11,7 @@ const ORANGE: u32 = 0xffff9f0a;
 const YELLOW: u32 = 0xffffd60a;
 const GREEN: u32 = 0xff30d158;
 const BLUE: u32 = 0xff64d2ff;
-const REGULAR: &str = "Segoe UI";
+pub const REGULAR: &str = "Segoe UI";
 pub const BOLD: &str = "Segoe UI Semibold";
 const LIGHT: &str = "Segoe UI Light";
 const ICONS: &str = "Segoe MDL2 Assets";
@@ -229,6 +230,117 @@ impl Paint {
             }
         }
     }
+    /// Previous, play or pause, next.
+    fn transport(&self, hit: control::Hit, cx: f32, cy: f32, playing: bool) {
+        match (hit, playing) {
+            (control::Hit::Previous, _) => self.triangles(cx, cy, -1.),
+            (control::Hit::Next, _) => self.triangles(cx, cy, 1.),
+            (_, true) => self.brush(WHITE, |b| {
+                self.round(cx - 8., cy - 10., 5.5, 20., 1.8, b);
+                self.round(cx + 2.5, cy - 10., 5.5, 20., 1.8, b);
+            }),
+            _ => self.triangle(cx - 6., cy, 17., 11., 1.),
+        }
+    }
+    /// Five bars around the height y, dots at rest.
+    fn wave(&self, x: f32, y: f32, high: f32, wave: &music::Wave, c: [u32; 2]) {
+        for (i, v) in wave.iter().enumerate() {
+            let h = 3.4 + (high - 3.4) * v;
+            let c = lens::mix(c[0], c[1], i as f32 / (music::BARS - 1) as f32);
+            self.brush(c, |b| self.round(x + i as f32 * 5.8, y - h / 2., 3.2, h, 1.6, b));
+        }
+    }
+    fn art(&self, m: &MediaInfo, x: f32, y: f32, size: f32) {
+        if m.tile.is_empty() {
+            self.brush(0x24ffffff, |b| self.round(x, y, size, size, size * 0.22, b));
+            self.text(x, y + size / 2., size, "\u{E8D6}", size * 0.4, ICONS, Center, SOFT);
+        } else {
+            self.tile(&m.tile, x, y, size);
+        }
+    }
+    /// The colours of the cover, or of what is behind the glass if there is none.
+    fn colours(&self, m: &MediaInfo, behind: u32) -> [u32; 2] {
+        lens::shades(m.colours.unwrap_or([behind; 2]), self.light)
+    }
+    /// Hands over what is drawn so far, for reading the pixels in between.
+    pub fn flush(&self) {
+        unsafe { GdipFlush(self.g, FlushIntentionSync) };
+    }
+    /// The tile at the end of the dock: the wave, or the volume while it changes.
+    pub fn music(&self, look: &bar::Look) {
+        let Some(m) = &look.media else { return };
+        let Some((_, x, w)) = look.dock().0.pop() else { return };
+        let heat = look.warmth(bar::Spot::Music);
+        let size = w * (1. + 0.13 * heat);
+        let (left, top) = (x - (size - w) / 2., 32. - size / 2. - 1.5 * heat);
+        let (cx, cy, k) = (left + size / 2., top + size / 2., size / 44.);
+        let colours = self.colours(m, look.tint);
+        let edge = x - w * 0.2 - 0.5;
+        self.line((edge, 20.), (edge, 44.), 1., 0x50ffffff);
+        self.brush(0x2effffff + ((heat * 40.) as u32) * 0x1000000, |b| self.round(left, top, size, size, size * 0.29, b));
+        if let Some((v, muted)) = look.level {
+            let (a, long) = (left + 9. * k, size - 18. * k);
+            if muted {
+                self.text(left, cy - 5. * k, size, MUTED, 15. * k, ICONS, Center, WHITE);
+            } else {
+                self.text(left, cy - 5. * k, size, &format!("{:.0}", v * 100.), 15. * k, BOLD, Center, WHITE);
+            }
+            self.line((a, cy + 11. * k), (a + long, cy + 11. * k), 4. * k, FAINT);
+            if v > 0. {
+                self.line((a, cy + 11. * k), (a + long * v, cy + 11. * k), 4. * k, if muted { SOFT } else { colours[0] });
+            }
+            return;
+        }
+        self.wave(cx - 13.2, cy, 26. * k, &look.wave, if m.playing { colours } else { [SOFT; 2] });
+    }
+    pub fn player(&self, p: &music::Player) {
+        use control::{Hit, PAD, WIDTH};
+        let Some(m) = &p.media else { return };
+        let (left, top) = (PAD + 4., PAD + 4.);
+        let colours = self.colours(m, p.sheet.tint());
+        let tint = colours[0];
+        self.art(m, left, top, music::ART);
+        let x = left + music::ART + 14.;
+        let room = WIDTH - PAD - 4. - x;
+        self.text(x, top + 16., room, &m.title, 16., BOLD, Left, WHITE);
+        self.text(x, top + 38., room, &m.artist, 13., REGULAR, Left, SOFT);
+        self.wave(x + 1., top + 68., 24., &p.wave, if m.playing { colours } else { [SOFT; 2] });
+        if let Some((now, then)) = p.lines() {
+            self.text(left, top + music::ART + 26., WIDTH - left * 2., &now, 15., BOLD, Center, WHITE);
+            self.text(left, top + music::ART + 47., WIDTH - left * 2., &then, 12.5, REGULAR, Center, SOFT);
+        }
+        for (hit, (x, y, w, h)) in music::layout(p.lyrics) {
+            let (hot, cx, cy) = (p.hover == Some(hit), x + w / 2., y + h / 2.);
+            if hit == Hit::Loud {
+                let v = p.volume();
+                let on = hot || p.dragging(hit);
+                self.text(x - 30., cy, 22., speaker(v.unwrap_or(0.)), 13., ICONS, Center, if v.is_some() { WHITE } else { SOFT });
+                self.line((x, cy), (x + w, cy), if on { 6. } else { 4. }, FAINT);
+                if let Some(v) = v.filter(|v| *v > 0. || on) {
+                    self.line((x, cy), (x + w * v, cy), if on { 6. } else { 4. }, tint);
+                    if on {
+                        self.dot(x + w * v, cy, 6.5, SNOW);
+                    }
+                }
+            } else if hit != Hit::Seek {
+                if hot {
+                    self.brush(0x22ffffff, |b| self.round(x, y, w, h, 16., b));
+                }
+                self.transport(hit, cx, cy, m.playing);
+            } else if m.length > 0. {
+                let at = p.position();
+                let end = x + w * (at / m.length) as f32;
+                let thick = if hot || p.dragging(hit) { 6. } else { 4. };
+                self.line((x, cy), (x + w, cy), thick, FAINT);
+                self.line((x, cy), (end, cy), thick, tint);
+                if hot || p.dragging(hit) {
+                    self.dot(end, cy, 6.5, SNOW);
+                }
+                self.text(x, cy + 17., 80., &clock(at), 11., REGULAR, Left, SOFT);
+                self.text(x + w - 80., cy + 17., 80., &format!("-{}", clock(m.length - at)), 11., REGULAR, Right, SOFT);
+            }
+        }
+    }
     pub fn status(&self, look: &bar::Look) {
         const MID: f32 = 32.;
         for (spot, x, w) in look.status().0 {
@@ -307,7 +419,25 @@ impl Paint {
     pub fn centre(&self, c: &control::Centre) {
         use control::*;
         for (hit, area) in c.layout().0 {
-            let (x, y, w, h) = area;
+            let (mut x, y, w, h) = area;
+            if let Hit::Item(i) | Hit::Pill(i) = hit {
+                let aside = c.slid(i);
+                if aside != 0. {
+                    unsafe { GdipSetClipRect(self.g, PAD + 4., y, INNER - 8., h, CombineModeReplace) };
+                    if let Hit::Item(_) = hit {
+                        // What it uncovers.
+                        let (long, right) = (aside.abs().min(w) - 8., x + w);
+                        let left = if aside < 0. { right - long } else { x };
+                        if long > 12. {
+                            self.brush(if far(aside) { RED } else { 0xb0ff453a }, |b| self.round(left, y + 4., long, h - 8., 11.9_f32.min(long / 2.), b));
+                        }
+                        if long > 34. {
+                            self.text(left, y + h / 2., long, "\u{E74D}", 15., ICONS, Center, SNOW);
+                        }
+                    }
+                    x += aside;
+                }
+            }
             let hot = c.hover == Some(hit);
             let (cx, cy) = (x + w / 2., y + h / 2.);
             let glow = |r: f32| {
@@ -336,15 +466,7 @@ impl Paint {
                 }
                 Hit::Previous | Hit::Next | Hit::Toggle => {
                     glow(14.);
-                    match (hit, c.media.as_ref().is_some_and(|m| m.playing)) {
-                        (Hit::Previous, _) => self.triangles(cx, cy, -1.),
-                        (Hit::Next, _) => self.triangles(cx, cy, 1.),
-                        (_, true) => self.brush(WHITE, |b| {
-                            self.round(cx - 8., cy - 10., 5.5, 20., 1.8, b);
-                            self.round(cx + 2.5, cy - 10., 5.5, 20., 1.8, b);
-                        }),
-                        _ => self.triangle(cx - 6., cy, 17., 11., 1.),
-                    }
+                    self.transport(hit, cx, cy, c.media.as_ref().is_some_and(|m| m.playing));
                     if hit == Hit::Previous {
                         // The card's words, placed by its first button.
                         let (left, top, room) = (x, y - 100., 132.);
@@ -360,7 +482,7 @@ impl Paint {
                 }
                 Hit::Volume => self.slider(area, c.shown[0], 0, c.now.volume.is_some_and(|v| v.1)),
                 Hit::Bright => self.slider(area, c.shown[1], 1, false),
-                Hit::Nothing | Hit::Mute => (),
+                Hit::Nothing | Hit::Mute | Hit::Seek | Hit::Loud => (),
                 Hit::Windows | Hit::Custom => {
                     let name = if hit == Hit::Custom { tr("Customize", "Настроить") } else { tr("Windows settings", "Параметры Windows") };
                     self.text(x + 4., cy, w - 8., name, 12.5, BOLD, Center, WHITE);
@@ -368,7 +490,95 @@ impl Paint {
                 Hit::Back => {
                     glow(12.);
                     self.text(x, cy, 32., "\u{E76B}", 13., ICONS, Center, WHITE);
-                    self.text(x + 32., cy, w - 32., tr("Settings", "Настройки"), 15., BOLD, Left, WHITE);
+                    let name = match c.page {
+                        Page::Wifi => "Wi-Fi".into(),
+                        Page::Blue => "Bluetooth".into(),
+                        Page::Tray => tr("Hidden icons", "Скрытые значки").into(),
+                        Page::Lang => tr("Language", "Язык").into(),
+                        Page::News => tr("Notifications", "Уведомления").into(),
+                        Page::Date => month_name(c.month),
+                        _ => tr("Settings", "Настройки").into(),
+                    };
+                    self.text(x + 32., cy, w - 32., &name, 15., BOLD, Left, WHITE);
+                    if c.page == Page::Date {
+                        self.month(c.month, y + 40.);
+                    } else if c.rows.is_empty() && c.page != Page::Custom {
+                        let none = match c.page {
+                            Page::Wifi if c.now.on[0] == Some(false) => tr("Wi-Fi is off", "Wi-Fi выключен"),
+                            Page::Blue if c.now.on[1] == Some(false) => tr("Bluetooth is off", "Bluetooth выключен"),
+                            Page::Wifi | Page::Blue => tr("Looking…", "Поиск…"),
+                            Page::News => tr("Nothing new", "Новых нет"),
+                            _ => tr("Nothing here", "Пусто"),
+                        };
+                        self.text(PAD, y + 72., WIDTH - PAD * 2., none, 13., REGULAR, Center, SOFT);
+                    }
+                }
+                Hit::Turn(by) => {
+                    glow(12.);
+                    self.text(x, cy, w, if by < 0 { "\u{E70E}" } else { "\u{E70D}" }, 12., ICONS, Center, WHITE);
+                }
+                Hit::Link(n) => {
+                    let l = c.links()[n];
+                    self.text(x + 4., cy, w - 8., tr(l.0, l.1), 12.5, BOLD, Center, WHITE);
+                }
+                Hit::Flip => match c.flip() {
+                    Some(k) => {
+                        let on = c.now.on[k] == Some(true);
+                        self.brush(if on { GREEN } else { 0x48ffffff }, |b| self.round(x, y, w, h, 11.9, b));
+                        self.dot(if on { x + 30. } else { x + 12. }, cy, 10., SNOW);
+                    }
+                    None => {
+                        self.brush(if hot { 0x50ffffff } else { 0x30ffffff }, |b| self.round(x, y, w, h, 11.9, b));
+                        self.text(x, cy, w, tr("Clear", "Очистить"), 12., BOLD, Center, WHITE);
+                    }
+                },
+                Hit::Pill(_) => {
+                    self.brush(if hot { 0x58ffffff } else { 0x34ffffff }, |b| self.round(x, y, w, h, 13.9, b));
+                    if c.page == Page::News {
+                        self.text(x, cy, w, "\u{E711}", 10., ICONS, Center, WHITE);
+                    } else {
+                        self.text(x, cy, w, tr("Disconnect", "Отключить"), 12., BOLD, Center, WHITE);
+                    }
+                }
+                Hit::Item(i) if c.page == Page::Tray => {
+                    glow(12.);
+                    let r = &c.rows[i];
+                    if r.tile.is_empty() {
+                        self.text(x, y + 23., w, "\u{E71D}", 20., ICONS, Center, WHITE);
+                    } else {
+                        self.tile(&r.tile, cx - 14., y + 9., 28.);
+                    }
+                    self.text(x + 3., y + 52., w - 6., &r.name, 10., REGULAR, Center, SOFT);
+                }
+                Hit::Item(i) => {
+                    let r = &c.rows[i];
+                    if i > c.top {
+                        self.line((x + 50., y), (x + w - 6., y), 1., 0x18ffffff);
+                    }
+                    if r.click != Click::Nothing || c.page == Page::News {
+                        glow(12.);
+                    }
+                    if r.tile.is_empty() {
+                        self.dot(x + 25., cy, 16., if r.on { 0xff0a84ff } else { 0x30ffffff });
+                        let ink = if r.on { SNOW } else { WHITE };
+                        if c.page == Page::Lang {
+                            self.text(x + 5., cy, 40., r.id.split(' ').nth(1).unwrap_or_default(), 12., BOLD, Center, ink);
+                        } else {
+                            self.text(x + 5., cy, 40., r.glyph, 15., ICONS, Center, ink);
+                        }
+                    } else {
+                        self.tile(&r.tile, x + 9., cy - 16., 32.);
+                    }
+                    let room = w - 58. - c.pill(i).map_or(0., |p| p + 10.);
+                    self.text(x + 52., cy - 8.5, room, &r.name, 13.5, BOLD, Left, WHITE);
+                    match c.asking.as_ref().filter(|a| a.0 == r.id) {
+                        Some((_, text)) => {
+                            self.brush(0x40000000, |b| self.round(x + 48., cy + 0.5, w - 56., 19., 7., b));
+                            let (s, ink) = if text.is_empty() { (tr("Password, then Enter", "Пароль, затем Enter").into(), 0xa0ffffff) } else { ("●".repeat(text.chars().count().min(26)), WHITE) };
+                            self.text(x + 55., cy + 9.5, w - 70., &format!("{s}|"), 11., REGULAR, Left, ink);
+                        }
+                        None => self.text(x + 52., cy + 9.5, room, &r.note, 11.5, REGULAR, Left, SOFT),
+                    }
                 }
                 Hit::Row(i) => {
                     let s = &SETTINGS[i];
@@ -395,6 +605,7 @@ impl Paint {
                     self.text(x, cy, w, tr(name.0, name.1), 12., BOLD, Center, WHITE);
                 }
             }
+            unsafe { GdipResetClip(self.g) };
         }
     }
     /// A shade over the glass keeps small names readable on any page.
@@ -477,6 +688,17 @@ impl Paint {
             let c = if p.hover == hit { 0x40ffffff } else { 0x1cffffff };
             self.dot(x, low, 17., c);
             self.text(x - 17., low, 34., glyph, 15., ICONS, Center, WHITE);
+        }
+    }
+    /// The label of a player: the song and its keys.
+    pub fn keys(&self, s: &str, w: f32, h: f32, playing: bool, hover: Option<control::Hit>) {
+        let keys = bar::keys_at(w);
+        self.text(18., h / 2. - 0.5, keys[0].1 - 26., s, 13., BOLD, Left, WHITE);
+        for (hit, x) in keys {
+            if hover == Some(hit) {
+                self.brush(0x30ffffff, |b| self.round(x, 4., bar::KEY, h - 8., (h - 8.) / 2. - 0.1, b));
+            }
+            self.transport(hit, x + bar::KEY / 2., h / 2., playing);
         }
     }
     pub fn label(&self, s: &str, w: f32, h: f32) {
@@ -616,7 +838,6 @@ impl Paint {
             let end = 162. + 154. * (pos / m.length) as f32;
             self.line((162., 77.), (316., 77.), 4., FAINT);
             self.line((162., 77.), (end, 77.), 4., WHITE);
-            let clock = |s: f64| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
             self.text(160., 92., 70., &clock(pos), 11., REGULAR, Left, SOFT);
             self.text(248., 92., 70., &format!("-{}", clock(m.length - pos)), 11., REGULAR, Right, SOFT);
         }
@@ -652,6 +873,112 @@ impl Paint {
         });
     }
 
+    pub fn tasks(&self, d: &Data) {
+        let (t, now) = (&d.tasks, tasks::seconds(&d.now));
+        self.text(16., 24., 200., Kind::Tasks.title(), 15., BOLD, Left, WHITE);
+        if let Some(hint) = t.hint(now) {
+            self.text(100., 24., WIDE - 146., &hint, 13., REGULAR, Right, SNOW);
+        } else if !t.list.is_empty() {
+            self.text(WIDE - 100., 24., 54., &t.list.len().to_string(), 13., REGULAR, Right, SOFT);
+        }
+        let (px, py) = (WIDE - 27., 24.);
+        self.dot(px, py, 11., 0x38ffffff);
+        self.line((px - 4.5, py), (px + 4.5, py), 1.8, WHITE);
+        self.line((px, py - 4.5), (px, py + 4.5), 1.8, WHITE);
+        let field = |y: f32| {
+            let (text, x) = t.view();
+            self.brush(0x40000000, |b| self.round(12., y - 12.5, WIDE - 24., 25., 9., b));
+            self.text(21., y, WIDE - 42., &text, 13., REGULAR, Left, WHITE);
+            self.line((21.5 + x, y - 7.), (21.5 + x, y + 7.), 1.2, WHITE);
+        };
+        if t.above() {
+            field(tasks::FIRST);
+            if t.draft.as_ref().is_some_and(|d| d.is_empty()) {
+                self.text(27., tasks::FIRST, WIDE - 48., tr("Call Alice 18:30, tea in 10 min", "Позвонить маме 18:30, чай через 10 мин"), 13., REGULAR, Left, 0x80ffffff);
+            }
+        } else if t.list.is_empty() {
+            self.text(16., 82., WIDE - 32., tr("Nothing to do", "Всё сделано"), 16., BOLD, Center, WHITE);
+            self.text(16., 104., WIDE - 32., tr("Click to add a task", "Нажмите, чтобы добавить задачу"), 13., REGULAR, Center, SOFT);
+        }
+        for (i, y) in t.rows() {
+            let task = &t.list[i];
+            let done = task.done.is_some();
+            if task.open {
+                field(y);
+                continue;
+            }
+            if done {
+                self.dot(26., y, 8.5, GREEN);
+                self.line((22.3, y + 0.3), (25., y + 3.), 1.8, SNOW);
+                self.line((25., y + 3.), (30., y - 3.), 1.8, SNOW);
+            } else {
+                self.outline(18., y - 8., 16., 16., 7.9, 1.5, SOFT);
+            }
+            let mut room = WIDE - 44. - 18.;
+            if let Some(due) = task.due {
+                let c = if !done && due <= now { ORANGE } else { SOFT };
+                self.text(WIDE - 118., y, 100., &format!("{}{}", if task.days != 0 { "↻ " } else { "" }, tasks::when(due, now)), 12., REGULAR, Right, c);
+                room -= 104.;
+            }
+            self.text(44., y, room, &task.text, 14., REGULAR, Left, if done { 0x80ffffff } else { WHITE });
+        }
+        if let Some((above, seen)) = t.bar() {
+            self.brush(0x60ffffff, |b| self.round(WIDE - 9., 42. + 102. * above, 3., 102. * seen, 1.5, b));
+        }
+    }
+    pub fn timer(&self, d: &Data) {
+        const C: f32 = SMALL / 2.;
+        let t = &d.timer;
+        let (left, share) = t.look();
+        self.arc(C, 60., 44., 5., 359.9, FAINT);
+        if t.started() && share > 0. {
+            self.arc(C, 60., 44., 5., 359.9 * share.min(1.), if t.running() { ORANGE } else { SOFT });
+        }
+        self.text(C - 42., 59., 84., &format!("{}:{:02}", left / 60, left % 60), 23., BOLD, Center, WHITE);
+        // The hit zones are thirds, in App::click.
+        for x in [29., C, SMALL - 29.] {
+            self.dot(x, 132., 15., 0x24ffffff);
+        }
+        if t.started() {
+            self.text(14., 132., 30., "\u{E711}", 12., ICONS, Center, WHITE);
+        } else {
+            self.line((24., 132.), (34., 132.), 2., WHITE);
+        }
+        let x = SMALL - 29.;
+        self.line((x - 5., 132.), (x + 5., 132.), 2., WHITE);
+        self.line((x, 127.), (x, 137.), 2., WHITE);
+        if t.running() {
+            self.brush(WHITE, |b| {
+                self.round(C - 5.5, 126., 4., 12., 1.4, b);
+                self.round(C + 1.5, 126., 4., 12., 1.4, b);
+            });
+        } else {
+            self.triangle(C - 3.5, 132., 9., 5.5, 1.);
+        }
+    }
+
+    /// A page of the calendar, so many months from now.
+    fn month(&self, from_now: i32, y: f32) {
+        use control::{PAD, WIDTH};
+        let (now, year, month) = month_at(from_now);
+        let first = locale(LOCALE_IFIRSTDAYOFWEEK).parse().unwrap_or(0); // 0 is Monday
+        let wide = (WIDTH - PAD * 2.) / 7.;
+        for i in 0..7 {
+            let name = locale(LOCALE_SSHORTESTDAYNAME1 + (i + first) % 7);
+            self.text(PAD + i as f32 * wide, y + 12., wide, &name, 12., BOLD, Center, if (i + first) % 7 > 4 { 0x80ffffff } else { SOFT });
+        }
+        let (lead, days) = month_grid(year, month, first);
+        for day in 1..=days {
+            let cell = lead + day - 1;
+            let (x, cy) = (PAD + (cell % 7) as f32 * wide, y + 44. + (cell / 7) as f32 * 36.);
+            let today = from_now == 0 && day == now.wDay as u32;
+            if today {
+                self.dot(x + wide / 2., cy, 16., RED);
+            }
+            let weekend = (cell + first) % 7 > 4;
+            self.text(x, cy, wide, &day.to_string(), 14., BOLD, Center, if today { SNOW } else if weekend { 0x90ffffff } else { WHITE });
+        }
+    }
     pub fn calendar(&self, d: &Data) {
         let t = &d.now;
         let first = locale(LOCALE_IFIRSTDAYOFWEEK).parse().unwrap_or(0); // 0 is Monday
@@ -715,6 +1042,16 @@ const MUTED: &str = "\u{E74F}";
 fn speaker(v: f32) -> &'static str {
     ["\u{E992}", "\u{E993}", "\u{E994}", "\u{E995}"][((v * 3.).ceil() as usize).min(3)]
 }
+fn clock(s: f64) -> String {
+    format!("{}:{:02}", s as u32 / 60, s as u32 % 60)
+}
+/// A cover as a tile with round corners, decoded once; empty if it is no picture.
+pub fn cover(art: &[u8]) -> Vec<u32> {
+    const N: i32 = shell::TILE;
+    let mut px = vec![0; (N * N) as usize];
+    let ok = !art.is_empty() && Paint::new(&mut px, N, N, 1., 0.).picture(art, 0., 0., N as f32, N as f32 * 0.22);
+    if ok { px } else { vec![] }
+}
 /// Width of one line of text.
 pub fn measure(s: &str, size: f32, face: &str) -> f32 {
     let mut px = [0u32; 1];
@@ -759,4 +1096,34 @@ fn months() {
     assert_eq!(month_grid(2026, 12, 0), (1, 31)); // Tuesday
     assert_eq!(month_grid(2028, 2, 0), (1, 29)); // leap year, Tuesday
     assert_eq!(month_grid(2026, 2, 6), (0, 28)); // Sunday, weeks start on Sunday
+}
+#[test]
+fn covers_become_tiles() {
+    unsafe {
+        let (mut t, input) = (0, GdiplusStartupInput { GdiplusVersion: 1, ..zeroed() });
+        GdiplusStartup(&mut t, &input, null_mut());
+    }
+    let path = std::env::temp_dir().join("liquid-cover-test.png");
+    save_png(path.to_str().unwrap(), &mut [0xff336699; 60 * 40], 60, 40);
+    let tile = cover(&fs::read(&path).unwrap());
+    let _ = fs::remove_file(path);
+    let n = shell::TILE as usize;
+    assert_eq!((tile[n * n / 2 + n / 2], tile[0]), (0xff336699, 0), "filled, with round corners");
+    assert!(cover(&[]).is_empty() && cover(b"no picture").is_empty());
+}
+/// Today, and the year and month so many months from it.
+fn month_at(from_now: i32) -> (SYSTEMTIME, i32, i32) {
+    let mut t: SYSTEMTIME = unsafe { zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    if public() {
+        t = Data::sample().now;
+    }
+    let n = t.wYear as i32 * 12 + t.wMonth as i32 - 1 + from_now;
+    (t, n.div_euclid(12), n.rem_euclid(12) + 1)
+}
+fn month_name(from_now: i32) -> String {
+    let (_, year, month) = month_at(from_now);
+    let name = locale(LOCALE_SMONTHNAME1 + month as u32 - 1);
+    let first = name.chars().next().map_or(String::new(), |c| c.to_uppercase().collect());
+    format!("{first}{} {year}", name.chars().skip(1).collect::<String>())
 }

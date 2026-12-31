@@ -1,11 +1,14 @@
 //! The dock: our own taskbar. The Windows one stays hidden behind it and returns on exit.
 use super::*;
+use lists::Page;
 use shell::{is_app, title, windows_on_top_first, Net, Program};
 const EDGE: f32 = 12.; // window margin around the glass
 const HEIGHT: f32 = 64.;
 const LOW: f32 = 8.; // between the glass and the screen edge
 const RADIUS: f32 = 32.;
 const TIP: f32 = 30.;
+const TOOLS: f32 = 42.; // the label of a player has keys
+pub const KEY: f32 = 38.;
 const DOCK: usize = 0;
 const STATUS: usize = 1;
 const LABEL: usize = 2;
@@ -21,6 +24,12 @@ pub enum Spot {
     Battery,
     Clock,
     Center,
+    Music,
+}
+/// The keys on the label of a player and their left edges.
+pub fn keys_at(w: f32) -> [(control::Hit, f32); 3] {
+    use control::Hit::*;
+    [(Previous, w - 8. - KEY * 3.), (Toggle, w - 8. - KEY * 2.), (Next, w - 8. - KEY)]
 }
 /// Everything drawn on the bar; it is redrawn when this changes.
 #[derive(Clone, PartialEq, Default)]
@@ -35,16 +44,20 @@ pub struct Look {
     pub net: Net,
     pub volume: Option<(f32, bool)>,
     pub battery: Option<(f32, bool)>,
+    pub media: Option<MediaInfo>,
+    pub wave: music::Wave,
+    pub level: Option<(f32, bool)>, // the music tile shows the volume for a moment
+    pub tint: u32, // of the wave, from what is behind it
 }
 impl Look {
     /// Places on the dock, their left edges and widths, then the full width.
     pub fn dock(&self) -> (Vec<(Spot, f32, f32)>, f32) {
         let (pad, gap) = ((HEIGHT - self.icon) / 2., self.icon * 0.2);
         let mut x = pad;
-        let spots = [Spot::Start].into_iter().chain((0..self.programs.len()).map(Spot::App));
+        let spots = [Spot::Start].into_iter().chain((0..self.programs.len()).map(Spot::App)).chain(self.media.iter().map(|_| Spot::Music));
         let out = spots
             .map(|s| {
-                if s == Spot::App(0) {
+                if matches!(s, Spot::App(0) | Spot::Music) {
                     x += gap + 1.; // the divider
                 }
                 let at = (s, x, self.icon);
@@ -84,6 +97,7 @@ fn wanted(covered: bool, full: bool, edge: bool, up: bool, over: bool) -> bool {
 
 pub struct Bar {
     pub on: bool,
+    pub away: bool, // sent off the free desktop by hand, comes at the edge as over a program
     glass: Vec<Widget>, // dock, status, label
     look: Look, // on screen
     next: Look, // latest facts
@@ -97,11 +111,17 @@ pub struct Bar {
     since: Instant,
     down: Option<Spot>,
     label: Option<Spot>,
+    tools: bool, // the label has keys
+    tool: Option<control::Hit>, // the one under the cursor
+    keyed: Option<control::Hit>, // the one drawn so
     beat: u32,
     last: Instant,
     peek: Option<Instant>, // the Windows taskbar is out
     pub panel: start::Panel,
     pub centre: control::Centre,
+    pub player: music::Player,
+    pub loud: Instant, // until then the music tile shows the volume
+    plain: Vec<u32>, // the dock without the wave: the icons are slow to draw
 }
 fn tray() -> HWND {
     unsafe { FindWindowW(w!("Shell_TrayWnd"), null()) }
@@ -164,10 +184,6 @@ pub unsafe fn keys(list: &[(u16, bool)]) {
         .collect();
     SendInput(all.len() as u32, all.as_ptr(), size_of::<INPUT>() as i32);
 }
-unsafe fn press(combo: &[u16]) {
-    let down = combo.iter().map(|&k| (k, true));
-    keys(&down.chain(combo.iter().rev().map(|&k| (k, false))).collect::<Vec<_>>());
-}
 /// Off the UI thread: a slow program must not freeze the glass.
 pub fn launch(what: &str) {
     let what = wide(what);
@@ -222,9 +238,12 @@ pub fn pane() -> Widget {
 impl Bar {
     pub fn new() -> Self {
         let now = Instant::now();
+        let centre = control::Centre::new(pane(), pane());
+        let mut player = music::Player::new(pane());
+        player.order = Some(centre.order.clone());
         Self {
             on: true,
-            glass: (0..3).map(|_| pane()).collect(),
+            glass: (0..=LABEL).map(|_| pane()).collect(),
             look: Look { icon: 44., ..Default::default() },
             next: Look::default(),
             open: 0.,
@@ -237,11 +256,18 @@ impl Bar {
             since: now,
             down: None,
             label: None,
+            tools: false,
+            tool: None,
+            keyed: None,
             beat: 0,
             last: now,
             peek: None,
+            away: false,
             panel: start::Panel::new(pane()),
-            centre: control::Centre::new(pane(), pane()),
+            centre,
+            player,
+            loud: now,
+            plain: vec![],
         }
     }
     /// Opens or closes the start panel above the dock.
@@ -250,11 +276,32 @@ impl Bar {
         let bottom = m.bottom - ((LOW + HEIGHT + 10.) * s) as i32;
         self.panel.toggle((m.left + m.right) / 2, bottom, s);
     }
-    /// Opens or closes the control center above the right end.
-    pub unsafe fn control(&mut self) {
+    /// Opens or closes a page of the control center above the right end.
+    pub unsafe fn control(&mut self, page: Page) {
         let (m, s) = (screen(), GetDpiForSystem() as f32 / 96.);
         let corner = POINT { x: m.right - (LOW * s) as i32, y: m.bottom - ((LOW + HEIGHT + 10.) * s) as i32 };
-        self.centre.toggle(corner, s);
+        self.centre.toggle(page, corner, s);
+    }
+    /// The next keyboard layout, with the list of them shown for a moment.
+    pub unsafe fn speak(&mut self) {
+        if !self.centre.quiet() {
+            let front = if self.centre.sheet.open { self.centre.front } else { GetForegroundWindow() };
+            self.centre.sheet.open = false;
+            self.control(Page::Lang);
+            self.centre.hush(front);
+        }
+        self.centre.next_lang();
+    }
+    /// Left end of the player, with its middle over the music tile.
+    pub fn over_music(&self, s: f32) -> i32 {
+        let at = self.look.dock().0.into_iter().find(|p| p.0 == Spot::Music).map_or(0., |p| p.1 + p.2 / 2.);
+        self.glass[DOCK].body().left + ((at - control::WIDTH / 2.) * s) as i32
+    }
+    /// Opens or closes the player above the wave.
+    unsafe fn play(&mut self) {
+        let (m, s) = (screen(), GetDpiForSystem() as f32 / 96.);
+        let corner = POINT { x: self.over_music(s), y: m.bottom - ((LOW + HEIGHT + 10.) * s) as i32 };
+        self.player.toggle(corner, s);
     }
     pub fn owns(&self, h: HWND) -> bool {
         !h.is_null() && self.glass.iter().any(|g| g.hwnd == h)
@@ -265,7 +312,7 @@ impl Bar {
         let mut msg = zeroed();
         while {
             // An open panel moves smoother if its glass waits for the end.
-            if !self.panel.sheet.open && !self.centre.sheet.open {
+            if !self.panel.sheet.open && !self.centre.sheet.open && !self.player.sheet.open {
                 let fresh = SHARED.lock().unwrap().strip.take();
                 if let Some(f) = fresh {
                     *frame = f;
@@ -275,13 +322,13 @@ impl Bar {
             }
             let moving = (self.on && self.turn(frame, frosted)) | self.centre.step();
             // Open panels need to know what goes on behind them.
-            let open = [&self.panel.sheet, &self.centre.sheet, &self.centre.level].into_iter().filter(|s| s.open);
+            let open = [&self.panel.sheet, &self.centre.sheet, &self.centre.level, &self.player.sheet].into_iter().filter(|s| s.open);
             SHARED.lock().unwrap().panels = open.map(|s| s.area).reduce(union);
             moving
         }
             && begun.elapsed() < Duration::from_millis(700)
             && PeekMessageW(&mut msg, null_mut(), WM_LBUTTONDOWN, WM_MOUSEWHEEL, PM_NOREMOVE) == 0
-            && PeekMessageW(&mut msg, null_mut(), OPEN_START, LEVEL, PM_NOREMOVE) == 0
+            && PeekMessageW(&mut msg, null_mut(), OPEN_START, OPEN_BLUE, PM_NOREMOVE) == 0
         {
             DwmFlush();
         }
@@ -338,9 +385,9 @@ impl Bar {
         let held = GetAsyncKeyState(VK_LBUTTON as i32) < 0;
         let top = m.bottom - ((HEIGHT + LOW * 2.) * s) as i32;
         let edge = at.y >= m.bottom - 1 && at.x < m.right && (!held || self.up);
-        let over = at.y >= top && at.x < m.right && at.x >= m.left;
+        let over = at.y >= top && at.x < m.right && at.x >= m.left || self.on_tools(at);
         let now = Instant::now();
-        if self.panel.sheet.open || self.centre.sheet.open || self.peek.is_none() && wanted(self.covered.0, self.full, edge, self.up, over) {
+        if self.panel.sheet.open || self.centre.sheet.open || self.player.sheet.open || self.peek.is_none() && wanted(self.covered.0 || self.away, self.full, edge, self.up, over) {
             (self.wish, self.up) = (now, true);
         } else if now - self.wish > Duration::from_millis(150) {
             self.up = false;
@@ -363,7 +410,15 @@ impl Bar {
         }
         self.settle(m, s, still && !self.up);
         self.centre.docked = self.open > 0.3;
-        let opening = self.panel.step(dt);
+        self.centre.bare = self.away && !self.covered.0;
+        if std::mem::take(&mut self.centre.old) {
+            self.peek = Some(Instant::now());
+            let t = tray();
+            opacity(t, None);
+            ShowWindow(t, SW_SHOW);
+            SetForegroundWindow(t);
+        }
+        let opening = self.panel.step(dt) | self.player.step(dt);
         opening || !still || self.look.warm.iter().any(|w| w.1 > 0. && w.1 < 1.)
     }
     /// The slower look around: windows, clock, programs, the Windows taskbar.
@@ -403,8 +458,12 @@ impl Bar {
             l.programs = s.programs.clone();
         }
         (l.net, l.volume) = (s.net, s.machine.as_ref().and_then(|m| m.volume));
+        let music = self.centre.prefs[control::DOCK_MUSIC] == 1;
+        l.media = s.media.clone().filter(|_| music);
+        (s.player, s.lyrics) = (self.player.sheet.open, self.centre.prefs[control::LYRICS] == 1);
+        s.listen = self.open > 0. && l.media.as_ref().is_some_and(|m| m.playing);
         let from = ours[DOCK].left.min(ours[STATUS].left);
-        s.home = Some(RECT { left: from, top: ours[DOCK].top - 90, right: m.right, bottom: m.bottom });
+        s.home = Some(RECT { left: from, top: ours[DOCK].top - ((TOOLS + 14.) * self.glass[DOCK].scale).max(90.) as i32, right: m.right, bottom: m.bottom });
         s.out = self.open > 0. || at.y > m.bottom - 120; // fresh glass before it is called
         drop(s);
         let mut t = zeroed();
@@ -443,8 +502,33 @@ impl Bar {
             ShowWindowAsync(tray, SW_HIDE);
         }
     }
+    /// The point is on the label with the keys, or on the way there from the dock.
+    fn on_tools(&self, at: POINT) -> bool {
+        let g = &self.glass[LABEL];
+        self.tools && g.on && holds(&RECT { bottom: self.glass[DOCK].body().top, ..g.body() }, at)
+    }
+    fn tool_at(&self, at: POINT) -> Option<control::Hit> {
+        let g = &self.glass[LABEL];
+        let (b, s) = (g.body(), g.scale);
+        let x = (at.x - b.left) as f32 / s;
+        let keys = keys_at((b.right - b.left) as f32 / s);
+        keys.into_iter().find(|k| self.on_tools(at) && at.y < b.bottom && x >= k.1 && x < k.1 + KEY).map(|k| k.0)
+    }
+    /// Whether this place belongs to what plays now.
+    fn plays(&self, s: Spot) -> bool {
+        let Some(m) = &self.look.media else { return false };
+        match s {
+            Spot::Music => true,
+            Spot::App(i) => self.look.programs.get(i).is_some_and(|p| shell::plays(&m.app, &p.id, &p.exe)),
+            _ => false,
+        }
+    }
     /// Finds what the point is on, in our window h.
     unsafe fn point(&mut self, h: HWND, at: POINT) {
+        if self.on_tools(at) {
+            self.hover = self.label; // the label stays while the cursor is on it
+            return;
+        }
         let mut hover = None;
         for (i, (spots, _)) in [self.look.dock(), self.look.status()].iter().enumerate() {
             let g = &self.glass[i];
@@ -462,6 +546,7 @@ impl Bar {
     unsafe fn heat(&mut self, at: POINT, dt: f32) -> Vec<(Spot, f32)> {
         self.point(if self.open > 0.9 { WindowFromPoint(at) } else { null_mut() }, at);
         let hover = self.hover;
+        self.tool = self.tool_at(at);
         let mut warm = self.look.warm.clone();
         if let Some(h) = hover.filter(|h| warm.iter().all(|w| w.0 != *h)) {
             warm.push((h, 0.001));
@@ -488,32 +573,41 @@ impl Bar {
         while look.icon > 24. && look.dock().1 > room {
             look.icon -= 1.;
         }
+        look.wave = SHARED.lock().unwrap().wave;
+        look.level = self.centre.now.volume.filter(|_| Instant::now() < self.loud);
         let warm = |l: &Look, dock: bool| -> Vec<(Spot, f32)> {
-            let on_dock = |s: Spot| matches!(s, Spot::Start | Spot::App(_));
+            let on_dock = |s: Spot| matches!(s, Spot::Start | Spot::App(_) | Spot::Music);
             l.warm.iter().copied().filter(|w| on_dock(w.0) == dock).collect()
         };
         // Each piece is redrawn only for its own changes: a frame lasts 7 ms at 144 Hz.
         let (a, b, new) = (&self.look, &look, self.glass[DOCK].hwnd.is_null() || self.glass[DOCK].scale != s);
-        let dock_new = new || (a.active, a.icon) != (b.active, b.icon) || a.programs != b.programs || warm(a, true) != warm(b, true);
+        let dock_new = new || (a.active, a.icon) != (b.active, b.icon) || a.programs != b.programs || a.media.is_some() != b.media.is_some() || warm(a, true) != warm(b, true);
         let status_new = new
             || (&a.time, &a.date, &a.language) != (&b.time, &b.date, &b.language)
             || (a.net, a.volume, a.battery) != (b.net, b.volume, b.battery)
             || warm(a, false) != warm(b, false);
+        let wave_new = b.media.is_some() && (a.media != b.media || a.wave != b.wave || a.level != b.level);
+        let song_new = a.media != b.media;
         // The glass has turned light or dark: its ink follows.
         let turned = |i: usize| self.glass[i].inked != self.glass[i].lens.bright;
         let (dock_new, status_new) = (dock_new || turned(DOCK), status_new || turned(STATUS));
+        if dock_new {
+            self.plain.clear();
+        }
         self.look = look;
         let label = self.hover.filter(|_| self.up && self.down.is_none() && self.since.elapsed() > Duration::from_millis(350));
-        let relabel = label != self.label || label.is_some() && turned(LABEL);
-        if !dock_new && !status_new && !relabel {
+        let tools = label.is_some_and(|l| self.plays(l)) && !self.player.sheet.open;
+        let tool = if tools { self.tool } else { None };
+        let relabel = label != self.label || tools != self.tools || tools && (song_new || self.keyed != tool) || label.is_some() && turned(LABEL);
+        if !dock_new && !status_new && !wave_new && !relabel {
             return;
         }
-        self.label = label;
+        (self.label, self.tools, self.keyed) = (label, tools, tool);
         let top = m.bottom - px(LOW + HEIGHT);
         let dock = self.look.dock().1;
         let left = (m.left + m.right - px(dock)) / 2;
         let right = m.right - px(LOW + status);
-        if dock_new {
+        if dock_new || wave_new {
             self.place(DOCK, rect(left, top, px(dock), px(HEIGHT)), s, frame, frosted);
         }
         if status_new {
@@ -522,16 +616,17 @@ impl Bar {
         if !relabel && !status_new {
             return;
         }
-        if let Some((spot, text)) = label.and_then(|l| Some((l, self.name(l)?))) {
+        if let Some((spot, text)) = label.and_then(|l| Some((l, self.name(if tools { Spot::Music } else { l })?))) {
             let (base, spots) = if self.look.dock().0.iter().any(|p| p.0 == spot) {
                 (left, self.look.dock().0)
             } else {
                 (right, self.look.status().0)
             };
             let Some(at) = spots.iter().find(|p| p.0 == spot) else { return };
-            let w = px(paint::measure(&text, 13., paint::BOLD).min(320.) + 28.);
-            let x = (base + px(at.1 + at.2 / 2.) - w / 2).min(m.right - px(LOW) - w);
-            self.place(LABEL, rect(x, top - px(TIP + 10.), w, px(TIP)), s, frame, frosted);
+            let (most, more, high) = if tools { (200., 34. + KEY * 3., TOOLS) } else { (320., 28., TIP) };
+            let w = px(paint::measure(&text, 13., paint::BOLD).min(most) + more);
+            let x = (base + px(at.1 + at.2 / 2.) - w / 2).min(m.right - px(LOW) - w).max(m.left + px(LOW));
+            self.place(LABEL, rect(x, top - px(high + 10.), w, px(high)), s, frame, frosted);
         } else if self.glass[LABEL].on {
             self.glass[LABEL].on = false;
             ShowWindow(self.glass[LABEL].hwnd, SW_HIDE);
@@ -541,7 +636,7 @@ impl Bar {
         Some(match s {
             Spot::Start => tr("Start", "Пуск").into(),
             Spot::App(i) => self.look.programs.get(i)?.name.clone(),
-            Spot::More => tr("Windows taskbar", "Панель Windows").into(),
+            Spot::More => tr("Hidden icons", "Скрытые значки").into(),
             Spot::Language => tr("Language", "Язык").into(),
             Spot::Network => match self.look.net {
                 Net::Off => tr("Offline", "Нет сети").into(),
@@ -555,10 +650,14 @@ impl Bar {
             Spot::Battery => format!("{} {:.0}%", tr("Battery", "Батарея"), self.look.battery?.0 * 100.),
             Spot::Clock => tr("Calendar", "Календарь").into(),
             Spot::Center => tr("Notifications", "Уведомления").into(),
+            Spot::Music => {
+                let m = self.look.media.as_ref()?;
+                if m.artist.is_empty() { m.title.clone() } else { format!("{} · {}", m.title, m.artist) }
+            }
         })
     }
     unsafe fn place(&mut self, i: usize, b: RECT, s: f32, frame: &Frame, frosted: bool) {
-        let text = if i == LABEL { self.label.and_then(|l| self.name(l)) } else { None };
+        let text = if i == LABEL { self.label.and_then(|l| self.name(if self.tools { Spot::Music } else { l })) } else { None };
         let g = &mut self.glass[i];
         if g.hwnd.is_null() {
             let through = if i == LABEL { WS_EX_TRANSPARENT } else { 0 };
@@ -597,14 +696,36 @@ impl Bar {
         g.pos = POINT { x: b.left - g.lens.m, y: b.top - g.lens.m };
         g.layer = vec![0; (g.lens.w * g.lens.h) as usize];
         g.inked = g.lens.bright;
+        let kept = i == DOCK && self.plain.len() == g.layer.len();
+        if kept {
+            g.layer.copy_from_slice(&self.plain);
+        }
+        if i == DOCK {
+            self.look.tint = lens::tint(&frame.crop(POINT { x: b.left, y: b.top }, g.lens.bw, g.lens.bh), g.inked);
+        }
         let mut p = Paint::new(&mut g.layer, g.lens.w, g.lens.h, s, EDGE);
         p.light = g.inked;
         match i {
-            DOCK => p.dock(&self.look),
+            DOCK if kept => p.music(&self.look),
+            DOCK => {
+                p.dock(&self.look);
+                p.flush();
+                self.plain.clone_from(&g.layer);
+                p.music(&self.look);
+            }
             STATUS => p.status(&self.look),
+            _ if self.tools => p.keys(&text.unwrap_or_default(), w, h, self.look.media.as_ref().is_some_and(|m| m.playing), self.keyed),
             _ => p.label(&text.unwrap_or_default(), w, h),
         }
         drop(p);
+        if i == LABEL {
+            // Only a label with keys takes clicks.
+            let style = GetWindowLongW(g.hwnd, GWL_EXSTYLE);
+            let through = WS_EX_TRANSPARENT as i32;
+            if (style & through == 0) != self.tools {
+                SetWindowLongW(g.hwnd, GWL_EXSTYLE, style ^ through);
+            }
+        }
         let show = i == LABEL && !g.on;
         g.on |= show;
         g.draw(frame, frosted, true);
@@ -640,6 +761,7 @@ impl Bar {
     pub fn live(&mut self, frame: &Frame) {
         self.panel.live(frame);
         self.centre.live(frame);
+        self.player.live(frame);
     }
     pub fn draw(&mut self, frame: &Frame, frosted: bool, force: bool) {
         self.glass.iter_mut().for_each(|g| g.draw(frame, frosted, force));
@@ -654,8 +776,38 @@ impl Bar {
         if !msg.hwnd.is_null() && msg.hwnd == self.centre.window() {
             return self.centre.pressed(msg);
         }
+        if !msg.hwnd.is_null() && msg.hwnd == self.player.window() && msg.message != WM_MOUSEWHEEL {
+            return self.player.pressed(msg);
+        }
+        if msg.message == WM_MOUSEWHEEL && !msg.hwnd.is_null() {
+            let way = if (msg.wParam >> 16) as i16 > 0 { 1 } else { -1 };
+            if msg.hwnd == self.glass[STATUS].hwnd {
+                self.centre.key(way);
+                return true;
+            }
+            self.point(msg.hwnd, msg.pt);
+            if msg.hwnd == self.player.window() && self.player.louder(way) {
+                return true;
+            }
+            if msg.hwnd == self.player.window() || self.owns(msg.hwnd) && self.hover == Some(Spot::Music) {
+                self.centre.nudge(way);
+                self.loud = Instant::now() + Duration::from_millis(1500);
+                return true;
+            }
+        }
         if !self.owns(msg.hwnd) {
             return false;
+        }
+        if msg.hwnd == self.glass[LABEL].hwnd {
+            if msg.message == WM_LBUTTONUP {
+                match self.tool_at(msg.pt) {
+                    Some(control::Hit::Previous) => self.player.send(MediaKey::Previous),
+                    Some(control::Hit::Toggle) => self.player.send(MediaKey::Toggle),
+                    Some(control::Hit::Next) => self.player.send(MediaKey::Next),
+                    _ => (),
+                }
+            }
+            return (WM_LBUTTONDOWN..=WM_MBUTTONDBLCLK).contains(&msg.message);
         }
         if (WM_LBUTTONDOWN..=WM_MBUTTONDBLCLK).contains(&msg.message) {
             self.point(msg.hwnd, msg.pt); // where the click was, not where the last frame saw the cursor
@@ -668,18 +820,15 @@ impl Bar {
                     self.act(s);
                 }
             }
-            WM_MBUTTONUP => {
-                if let Some(Spot::App(i)) = self.hover {
-                    launch(&self.look.programs[i].open);
-                }
-            }
+            WM_MBUTTONUP => match self.hover {
+                Some(Spot::App(i)) => launch(&self.look.programs[i].open),
+                Some(Spot::Music) => self.player.send(MediaKey::Toggle),
+                _ => (),
+            },
             WM_RBUTTONUP => match self.hover {
                 Some(Spot::App(i)) => self.program_menu(i, msg),
                 _ => return false,
             },
-            WM_MOUSEWHEEL if self.glass[STATUS].hwnd == msg.hwnd => {
-                self.centre.key(if (msg.wParam >> 16) as i16 > 0 { 1 } else { -1 });
-            }
             _ => return false,
         }
         true
@@ -687,17 +836,12 @@ impl Bar {
     unsafe fn act(&mut self, s: Spot) {
         match s {
             Spot::Start => self.start(),
-            Spot::Language => press(&[VK_LWIN, VK_SPACE]),
-            Spot::Clock => press(&[VK_LWIN, VK_MENU, b'D' as u16]),
-            Spot::Center => press(&[VK_LWIN, b'A' as u16]),
-            Spot::Network | Spot::Volume | Spot::Battery => self.control(),
-            Spot::More => {
-                self.peek = Some(Instant::now());
-                let t = tray();
-                opacity(t, None);
-                ShowWindow(t, SW_SHOW);
-                SetForegroundWindow(t);
-            }
+            Spot::Music => self.play(),
+            Spot::Language => self.control(Page::Lang),
+            Spot::Clock => self.control(Page::Date),
+            Spot::Center => self.control(Page::News),
+            Spot::Network | Spot::Volume | Spot::Battery => self.control(Page::Main),
+            Spot::More => self.control(Page::Tray),
             Spot::App(i) => {
                 let Some(p) = self.look.programs.get(i) else { return };
                 let w = &p.windows;
@@ -749,6 +893,11 @@ impl Bar {
             n => focus(p.windows[n - 1] as HWND),
         }
     }
+    /// Off the desktop at once, even from under the cursor, or back.
+    pub fn send(&mut self, away: bool) {
+        self.away = away;
+        self.up &= !away;
+    }
     /// Gives the Windows taskbar back as it was.
     pub unsafe fn restore(&mut self) {
         for g in &mut self.glass {
@@ -756,7 +905,10 @@ impl Bar {
             ShowWindow(g.hwnd, SW_HIDE);
         }
         (self.open, self.speed, self.up, self.peek) = (0., 0., false, None);
-        SHARED.lock().unwrap().out = false;
+        let mut s = SHARED.lock().unwrap();
+        (s.out, s.listen, s.player) = (false, false, false);
+        drop(s);
+        self.player.restore();
         start::CATCH.store(false, std::sync::atomic::Ordering::Relaxed);
         self.centre.restore();
         self.panel.sheet.open = false;
@@ -783,12 +935,19 @@ impl Bar {
         look.battery = Some((0.87, false));
         (look.time, look.date, look.language) = ("10:09".into(), "Mon, 28 Dec".into(), "EN".into());
         look.warm = vec![(Spot::App(2), 1.)];
+        look.media = Data::sample().media;
+        SHARED.lock().unwrap().wave = music::SAMPLE;
         self.arrange(look.clone(), m, s, frame, false);
         for g in &mut self.glass[..LABEL] {
             g.compose(frame, false, true);
         }
+        let labelled = self.loud > Instant::now(); // the scene with the volume shows the keys too
+        if labelled {
+            (self.hover, self.since, self.tool) = (Some(Spot::Music), Instant::now() - Duration::from_secs(1), Some(control::Hit::Toggle));
+            self.glass[LABEL].on = true; // so that no window comes up
+        }
         self.arrange(look, m, s, frame, false); // in the right ink
-        self.glass[..LABEL]
+        self.glass[..if labelled { LABEL + 1 } else { LABEL }]
             .iter_mut()
             .filter_map(|g| {
                 let pos = g.pos;
@@ -823,7 +982,7 @@ fn shows_by_one_rule() {
 }
 #[test]
 fn places_do_not_overlap() {
-    let look = Look { icon: 44., battery: Some((1., true)), programs: vec![Program::default(); 5], ..Default::default() };
+    let look = Look { icon: 44., battery: Some((1., true)), programs: vec![Program::default(); 5], media: Data::sample().media, ..Default::default() };
     for (spots, width) in [look.dock(), look.status()] {
         assert!(spots.windows(2).all(|p| p[0].1 + p[0].2 <= p[1].1));
         let last = spots.last().unwrap();
@@ -859,6 +1018,16 @@ fn speed() {
             g.compose(&f, false, true);
             ms[2] += t.elapsed().as_secs_f64() * 10.;
         }
+        let look = Look { media: Data::sample().media, wave: music::SAMPLE, ..look };
+        let plain = b.glass[DOCK].layer.clone();
+        let g = &mut b.glass[DOCK];
+        let t = Instant::now();
+        for _ in 0..100 {
+            g.layer.copy_from_slice(&plain);
+            Paint::new(&mut g.layer, g.lens.w, g.lens.h, 1.25, EDGE).music(&look);
+            g.compose(&f, false, true);
+        }
+        println!("wave {:.2} ms", t.elapsed().as_secs_f64() * 10.);
         println!("paint {:.2} ms, blur {:.2} ms, all of compose {:.2} ms", ms[0], ms[1], ms[2]);
     }
 }

@@ -2,15 +2,16 @@
 use super::*;
 use std::collections::HashMap;
 use windows::{
-    core::{Interface, HSTRING, PWSTR},
+    core::{Interface, BSTR, GUID, HSTRING, PCWSTR, PWSTR},
     Networking::Connectivity::NetworkInformation,
     Win32::{
         Foundation::{HWND as Handle, PROPERTYKEY as Key, SIZE as Size},
         System::Com::{StructuredStorage::PropVariantToStringAlloc, *},
+        System::Variant::VARIANT,
         UI::Shell::{
             BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, ShellLink,
             PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
-            SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+            SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
         },
     },
 };
@@ -67,6 +68,9 @@ unsafe fn born(h: HWND) -> u64 {
 unsafe fn exe_of(h: HWND) -> String {
     let mut pid = 0;
     GetWindowThreadProcessId(h, &mut pid);
+    exe(pid)
+}
+pub unsafe fn exe(pid: u32) -> String {
     let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if p.is_null() {
         return String::new();
@@ -225,8 +229,14 @@ unsafe fn picture(item: &IShellItem2) -> Option<(Vec<u32>, i32)> {
     large
 }
 unsafe fn picture_of(item: &IShellItem2, size: i32) -> Option<(Vec<u32>, i32)> {
-    let factory: IShellItemImageFactory = item.cast().ok()?;
-    let bmp = factory.GetImage(Size { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?.0;
+    let (mut px, w, h) = bitmap(&item.cast().ok()?, size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)?;
+    if w == h {
+        lift(&mut px, accent());
+    }
+    trim(&px, w, h)
+}
+unsafe fn bitmap(from: &IShellItemImageFactory, size: i32, how: SIIGBF) -> Option<(Vec<u32>, i32, i32)> {
+    let bmp = from.GetImage(Size { cx: size, cy: size }, how).ok()?.0;
     let mut info: BITMAP = zeroed();
     GetObjectW(bmp, size_of::<BITMAP>() as i32, (&mut info as *mut BITMAP).cast());
     let (w, h) = (info.bmWidth, info.bmHeight);
@@ -237,10 +247,100 @@ unsafe fn picture_of(item: &IShellItem2, size: i32) -> Option<(Vec<u32>, i32)> {
     GetDIBits(dc, bmp, 0, h as u32, px.as_mut_ptr().cast(), &mut head, DIB_RGB_COLORS);
     ReleaseDC(null_mut(), dc);
     DeleteObject(bmp);
-    if w == h {
-        lift(&mut px, accent());
+    Some((px, w, h))
+}
+/// Calls a method of a scripting object by its name.
+unsafe fn call(on: &IDispatch, name: &str, with: &[&str]) -> windows::core::Result<VARIANT> {
+    let (name, mut id) = (HSTRING::from(name), 0);
+    on.GetIDsOfNames(&GUID::zeroed(), &PCWSTR(name.as_ptr()), 1, 0, &mut id)?;
+    let mut with: Vec<VARIANT> = with.iter().rev().map(|&s| s.into()).collect(); // the last one first
+    let all = DISPPARAMS { rgvarg: with.as_mut_ptr(), cArgs: with.len() as u32, ..Default::default() };
+    let mut out = VARIANT::default();
+    on.Invoke(id, &GUID::zeroed(), 0, DISPATCH_METHOD, &all, Some(&mut out), None, None)?;
+    Ok(out)
+}
+/// A song file: where it is, its title and artist.
+type Song = (PathBuf, String, String);
+/// Song files the index of Windows knows, by a condition in its SQL.
+unsafe fn songs(which: &str) -> windows::core::Result<Vec<Song>> {
+    let db: IDispatch = CoCreateInstance(&CLSIDFromProgID(windows::core::w!("ADODB.Connection"))?, None, CLSCTX_INPROC_SERVER)?;
+    call(&db, "Open", &["Provider=Search.CollatorDSO;Extended Properties='Application=Windows';"])?;
+    let rows = call(&db, "Execute", &[&format!("SELECT TOP 8 System.ItemUrl, System.Title, System.Music.DisplayArtist FROM SystemIndex WHERE System.Kind = 'music' AND {which}")])?;
+    let rows = IDispatch::try_from(&rows)?;
+    let text = BSTR::try_from(&call(&rows, "GetString", &[])?)?.to_string(); // fails when there are none
+    Ok(rows_of(&text))
+}
+fn rows_of(text: &str) -> Vec<Song> {
+    let row = |l: &str| {
+        let mut parts = l.split('\t');
+        let path: PathBuf = parts.next()?.trim().strip_prefix("file:")?.replace('/', "\\").into();
+        let mut text = || parts.next().unwrap_or_default().trim().to_string();
+        let title = Some(text()).filter(|t| !t.is_empty()).or_else(|| Some(path.file_stem()?.to_string_lossy().into()))?;
+        Some((path, title, text()))
+    };
+    text.split('\r').filter_map(row).collect()
+}
+/// The one song all these files are; nothing if they are different ones.
+fn only(all: Vec<Song>) -> Option<Song> {
+    let same = all.windows(2).all(|p| p[0].1.to_lowercase() == p[1].1.to_lowercase());
+    all.into_iter().next().filter(|_| same)
+}
+#[test]
+fn knows_one_song_from_several() {
+    let all = rows_of("file:C:/a/One.mp3\tSong\tMe\rfile:C:/b/Two.wav\t\t\r");
+    assert_eq!(all[0], (r"C:\a\One.mp3".into(), "Song".into(), "Me".into()));
+    assert_eq!(all[1].1, "Two", "a file without tags has its name");
+    assert!(only(all.clone()).is_none() && only(vec![]).is_none());
+    assert_eq!(only(vec![all[0].clone(), all[0].clone()]).unwrap().1, "Song");
+}
+/// Asks the index in a thread of its own, and not for long: a sleeping disk must not stop the music.
+fn ask<T: Send + 'static>(what: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let _ = tx.send(what());
+    });
+    rx.recv_timeout(Duration::from_secs(4)).ok()?
+}
+/// Title, artist and cover of the song of exactly this length, in 100 ns. Media Player at times
+/// tells nothing else, and the index has the same number to the last digit.
+pub fn by_length(ticks: i64) -> Option<(String, String, Vec<u8>)> {
+    ask(move || unsafe {
+        let (path, title, artist) = only(songs(&format!("System.Media.Duration = {ticks}")).ok()?)?;
+        Some((title, artist, art(&path).unwrap_or_default()))
+    })
+}
+/// The cover inside the song's own file, as a .bmp, for players that show none to Windows.
+/// Nothing leaves the computer.
+pub fn cover(title: &str, artist: &str) -> Option<Vec<u8>> {
+    let (title, artist) = (title.to_string(), artist.to_string());
+    ask(move || unsafe {
+        let safe = title.replace('\'', "''");
+        // One of several artists is enough.
+        let first = artist.split([',', ';', '&']).next().unwrap_or_default().replace('\'', "''").replace('"', " ");
+        let tagged = if first.trim().is_empty() { vec![] } else {
+            songs(&format!("System.Title = '{safe}' AND CONTAINS(System.Music.Artist, '\"{}\"')", first.trim())).unwrap_or_default()
+        };
+        // Players call a file without tags by its name.
+        let named = || {
+            let mut all = songs(&format!("System.FileName LIKE '{safe}.%'")).unwrap_or_default();
+            all.retain(|p| p.0.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(&title)));
+            all
+        };
+        tagged.iter().find_map(|p| art(&p.0)).or_else(|| named().iter().find_map(|p| art(&p.0)))
+    })
+}
+unsafe fn art(song: &std::path::Path) -> Option<Vec<u8>> {
+    let from: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(song), None).ok()?;
+    let (px, w, h) = bitmap(&from, 256, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK).filter(|a| !a.0.is_empty())?;
+    let mut out = b"BM".to_vec();
+    for v in [54 + px.len() as i32 * 4, 0, 54, 40, w, -h, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+        out.extend(v.to_le_bytes());
     }
-    trim(&px, w, h)
+    out.extend(px.iter().flat_map(|p| p.to_le_bytes()));
+    Some(out)
 }
 /// The icon a window carries itself, for programs the shell knows nothing about.
 unsafe fn own_icon(h: HWND) -> Option<(Vec<u32>, i32)> {
@@ -252,9 +352,20 @@ unsafe fn own_icon(h: HWND) -> Option<(Vec<u32>, i32)> {
     if icon == 0 {
         return None;
     }
-    let mut c = Canvas::new(48, 48);
-    DrawIconEx(c.dc, 0, 0, icon as HICON, 48, 48, 0, null_mut(), DI_NORMAL);
-    trim(c.pixels(), 48, 48)
+    drawn(icon as HICON, 48)
+}
+unsafe fn drawn(icon: HICON, size: i32) -> Option<(Vec<u32>, i32)> {
+    let mut c = Canvas::new(size, size);
+    DrawIconEx(c.dc, 0, 0, icon, size, size, 0, null_mut(), DI_NORMAL);
+    let px = c.pixels();
+    if px.iter().all(|p| p >> 24 == 0) {
+        px.iter_mut().filter(|p| **p != 0).for_each(|p| *p |= 0xff000000); // an old icon without opacity
+    }
+    trim(px, size, size)
+}
+/// For the icons of the tray.
+pub unsafe fn icon_tile(icon: HICON) -> Option<Vec<u32>> {
+    drawn(icon, 32).map(|(px, side)| bake(&px, side))
 }
 
 // ---------- programs ----------
@@ -303,6 +414,32 @@ fn belongs(p: &Program, id: &str, exe: &str) -> bool {
         return p.id == id;
     }
     (!id.is_empty() && p.id == id) || (!exe.is_empty() && p.exe.eq_ignore_ascii_case(exe))
+}
+/// Whether the player that Windows calls app is the program with this id and file.
+pub fn plays(app: &str, id: &str, exe: &str) -> bool {
+    let file = exe.rsplit('\\').next().unwrap_or_default().to_lowercase();
+    let app = app.to_lowercase();
+    if app.is_empty() {
+        return false;
+    }
+    // Store apps are Name_publisher!App and live in a folder Name_version_publisher.
+    let store = app.split_once('!').and_then(|(family, _)| family.split_once('_'));
+    app == id.to_lowercase()
+        || !file.is_empty() && (app == file || app == exe.to_lowercase() || file.strip_suffix(".exe") == app.split('.').next())
+        || store.is_some_and(|(name, _)| exe.to_lowercase().contains(&format!("\\{name}_")))
+}
+/// The same for a process that makes sound: some ids are known only from the program's window.
+pub fn heard(app: &str, exe: &str, programs: &[Program]) -> bool {
+    plays(app, "", exe) || !exe.is_empty() && programs.iter().any(|p| p.exe.eq_ignore_ascii_case(exe) && plays(app, &p.id, &p.exe))
+}
+#[test]
+fn finds_the_player() {
+    let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+    assert!(plays("MSEdge", "", edge) && plays("Spotify.exe", "", r"C:\x\Spotify.exe"));
+    assert!(plays("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic", "", r"C:\Program Files\WindowsApps\Microsoft.ZuneMusic_11.2_x64__8wekyb3d8bbwe\Music.exe"));
+    assert!(!plays("MSEdge", "Chrome", r"C:\x\chrome.exe") && !plays("", "", "") && !plays("MSEdge", "", ""));
+    let fox = Program { id: "308046B0AF4A39CB".into(), exe: r"C:\f\firefox.exe".into(), ..Default::default() };
+    assert!(heard("308046B0AF4A39CB", r"C:\f\Firefox.exe", std::slice::from_ref(&fox)) && !heard("308046B0AF4A39CB", edge, &[fox]));
 }
 unsafe fn meet(h: HWND, id: String, exe: String) -> Program {
     let store = (!id.is_empty()).then(|| format!("shell:AppsFolder\\{id}"));

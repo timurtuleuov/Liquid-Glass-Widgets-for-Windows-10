@@ -49,35 +49,61 @@ impl Drop for Canvas {
         }
     }
 }
-// Sliding box filter, transposed on each pass.
+/// Two box filters each way. Whole rows at a time, which the compiler turns into vector code.
 pub fn blur(data: &mut [u32], w: usize, h: usize, r: usize) {
+    #[target_feature(enable = "avx2")]
+    fn wide(data: &mut [u32], w: usize, h: usize, r: usize) {
+        slide(data, w, h, r)
+    }
+    if data.is_empty() {
+        return; // a panel that has not looked behind itself yet
+    }
+    if is_x86_feature_detected!("avx2") {
+        return unsafe { wide(data, w, h, r) };
+    }
+    slide(data, w, h, r)
+}
+#[inline(always)]
+fn slide(data: &mut [u32], w: usize, h: usize, r: usize) {
+    #[inline(always)]
     fn pass(src: &[u32], dst: &mut [u32], w: usize, h: usize, r: usize) {
-        for y in 0..h {
-            let row = &src[y * w..][..w];
-            let split = |x: usize| {
-                let p = row[x.min(w - 1)] as u64;
-                (p & 255) | ((p & 0xff00) << 12) | ((p & 0xff0000) << 24)
-            };
-            let mut sum = split(0) * r as u64;
-            for x in 0..=r {
-                sum += split(x);
+        let (_, src, _) = unsafe { src.align_to::<u8>() };
+        let (_, dst, _) = unsafe { dst.align_to_mut::<u8>() };
+        let n = w * 4;
+        let row = |y: usize| &src[y.min(h - 1) * n..][..n];
+        let mut sum = vec![0u16; n];
+        for y in (0..r).map(|_| 0).chain(0..=r) {
+            for (s, &v) in sum.iter_mut().zip(row(y)) {
+                *s += v as u16;
             }
-            // Fixed-point reciprocal: exact for sums below 2^20 and far cheaper than division.
-            let k = (1u64 << 32) / (2 * r + 1) as u64 + 1;
-            for x in 0..w {
-                dst[x * h + y] = ((((sum & 0xfffff) * k) >> 32)
-                    | (((((sum >> 20) & 0xfffff) * k) >> 32) << 8)
-                    | ((((sum >> 40) * k) >> 32) << 16)) as u32;
-                sum += split(x + r + 1);
-                sum -= split(x.saturating_sub(r));
+        }
+        let k = 65536 / (2 * r as u32 + 1) + 1;
+        for (y, out) in dst.chunks_exact_mut(n).enumerate() {
+            let (new, old) = (row(y + r + 1), row(y.saturating_sub(r)));
+            for (((o, s), &new), &old) in out.iter_mut().zip(&mut sum).zip(new).zip(old) {
+                *o = ((*s as u32 * k) >> 16) as u8;
+                *s = s.wrapping_add(new as u16).wrapping_sub(old as u16);
             }
         }
     }
-    let mut tmp = vec![0; data.len()];
-    for _ in 0..2 {
-        pass(data, &mut tmp, w, h, r);
-        pass(&tmp, data, h, w, r);
+    #[inline(always)]
+    fn turn(src: &[u32], dst: &mut [u32], w: usize, h: usize) {
+        for top in (0..h).step_by(8) {
+            for x in 0..w {
+                for y in top..(top + 8).min(h) {
+                    dst[x * h + y] = src[y * w + x];
+                }
+            }
+        }
     }
+    let r = r.min(127); // the sums are 16 bit
+    let mut tmp = vec![0; data.len()];
+    pass(data, &mut tmp, w, h, r);
+    pass(&tmp, data, w, h, r);
+    turn(data, &mut tmp, w, h);
+    pass(&tmp, data, h, w, r);
+    pass(data, &mut tmp, h, w, r);
+    turn(&tmp, data, h, w);
 }
 /// A high-contrast abstract background makes refraction visible in the previews.
 pub fn demo(w: i32, h: i32, pale: bool) -> Vec<u32> {
@@ -101,4 +127,5 @@ fn uniform_blur() {
     let mut p = [0x41efac; 120];
     blur(&mut p, 12, 10, 6);
     assert_eq!(p, [0x41efac; 120]);
+    blur(&mut [], 0, 0, 6);
 }

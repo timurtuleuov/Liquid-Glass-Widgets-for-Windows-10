@@ -331,7 +331,7 @@ pub static LEVELS: AtomicBool = AtomicBool::new(false); // the volume keys are o
 pub static WIN_A: AtomicBool = AtomicBool::new(false);
 static LAST: AtomicU32 = AtomicU32::new(0);
 /// Looks at the Win and volume keys only. Win with another key goes on to Windows, except
-/// Win+S, and Win+A if the settings say so.
+/// Win+S, Win+K, Win+Space, and Win+A if the settings say so.
 unsafe extern "system" fn keys(code: i32, what: WPARAM, info: LPARAM) -> LRESULT {
     let k = &*(info as *const KBDLLHOOKSTRUCT);
     let key = k.vkCode as u16;
@@ -369,6 +369,15 @@ unsafe extern "system" fn keys(code: i32, what: WPARAM, info: LPARAM) -> LRESULT
                     bar::keys(&[(BLANK, true), (BLANK, false)]);
                     ask(if key == 83 { OPEN_START } else { OPEN_CENTRE });
                 }
+                return 1;
+            }
+            32 | 75 if down && HELD.load(Relaxed) && CATCH.load(Relaxed) => {
+                if ALONE.swap(false, Relaxed) {
+                    bar::keys(&[(BLANK, true), (BLANK, false)]);
+                } else if key == 75 {
+                    return 1; // held down
+                }
+                ask(if key == 32 { NEXT_LANG } else { OPEN_BLUE });
                 return 1;
             }
             _ if down => ALONE.store(false, Relaxed),

@@ -1,11 +1,12 @@
 //! The control center, the slider that shows volume and brightness, and the settings of both.
 use super::*;
+use lists::{Ask, Click, Page, Row};
 use std::{
     mem::discriminant,
     sync::{atomic::Ordering::Relaxed, mpsc::RecvTimeoutError},
 };
 use windows::{
-    core::Result as Win,
+    core::{Interface, Result as Win},
     Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState},
     Networking::Connectivity::NetworkInformation,
     Win32::{
@@ -28,7 +29,7 @@ pub struct Setting {
 const fn setting(key: &'static str, en: &'static str, ru: &'static str, choices: &'static [(&'static str, &'static str)], first: u8) -> Setting {
     Setting { key, name: (en, ru), choices, first }
 }
-pub const SETTINGS: [Setting; 10] = [
+pub const SETTINGS: [Setting; 12] = [
     setting("clock", "Time always on screen", "Время всегда на экране", &[], 1),
     setting("clock-place", "Its corner", "Где показывать", &[("↖", "↖"), ("↑", "↑"), ("↗", "↗"), ("↙", "↙"), ("↘", "↘")], 4),
     setting("level", "Volume and brightness slider", "Ползунок громкости и яркости", &[], 1),
@@ -39,6 +40,8 @@ pub const SETTINGS: [Setting; 10] = [
     setting("centre-brightness", "Show brightness", "Показывать яркость", &[], 1),
     setting("centre-night", "Show night light", "Показывать ночной свет", &[], 1),
     setting("centre-win-a", "Open with Win+A", "Открывать по Win+A", &[], 0),
+    setting("dock-music", "Show music in the dock", "Показывать музыку в доке", &[], 1),
+    setting("lyrics", "Song lyrics from lrclib.net", "Текст песен с lrclib.net", &[], 0),
 ];
 const CLOCK: usize = 0;
 const PLACE: usize = 1;
@@ -50,23 +53,41 @@ const MUSIC: usize = 6;
 const BRIGHT: usize = 7;
 const NIGHT: usize = 8;
 const WIN_A: usize = 9;
+pub const DOCK_MUSIC: usize = 10;
+pub const LYRICS: usize = 11;
 
 // ---------- the machine ----------
 #[derive(Clone, PartialEq, Default)]
 pub struct State {
     pub volume: Option<(f32, bool)>, // level, muted
+    pub player: Option<f32>, // its own volume, read while the player is open
     pub bright: Option<f32>,
     pub on: [Option<bool>; 3], // Wi-Fi, Bluetooth, night light; None: there is no such thing
     pub network: String,
 }
 pub enum Order {
     Volume(f32, bool),
+    Player(f32),
     Bright(f32),
     Switch(usize, bool),
 }
 unsafe fn speakers() -> Win<IAudioEndpointVolume> {
     let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     all.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)
+}
+/// Volumes of everything the player plays through: browsers have several.
+unsafe fn voices(app: &str, programs: &[shell::Program]) -> Win<Vec<ISimpleAudioVolume>> {
+    let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let sounds: IAudioSessionManager2 = all.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)?;
+    let list = sounds.GetSessionEnumerator()?;
+    let mut out = vec![];
+    for i in 0..list.GetCount()? {
+        let one: IAudioSessionControl2 = list.GetSession(i)?.cast()?;
+        if one.GetProcessId().is_ok_and(|id| shell::heard(app, &shell::exe(id), programs)) {
+            out.push(one.cast()?);
+        }
+    }
+    Ok(out)
 }
 /// Brightness of the built-in screen, after setting it if asked.
 /// ponytail: external monitors need DDC/CI (dxva2); add it when someone has one.
@@ -165,12 +186,22 @@ pub fn watch(orders: Receiver<Order>) {
             }
             let out = speakers();
             let mut all = beat.is_multiple_of(16);
+            let s = SHARED.lock().unwrap();
+            let app = s.media.as_ref().filter(|_| s.player).map(|m| (m.app.clone(), s.programs.clone()));
+            drop(s);
+            let voices = app.and_then(|(app, programs)| voices(&app, &programs).ok()).unwrap_or_default();
             for o in todo {
                 match o {
                     Order::Volume(v, mute) => {
                         if let Ok(e) = &out {
                             let _ = e.SetMasterVolumeLevelScalar(v, null());
                             let _ = e.SetMute(mute, null());
+                        }
+                    }
+                    Order::Player(v) => {
+                        for one in &voices {
+                            let _ = one.SetMasterVolume(v, null());
+                            let _ = one.SetMute(false, null());
                         }
                     }
                     Order::Bright(v) => {
@@ -187,6 +218,8 @@ pub fn watch(orders: Receiver<Order>) {
                 }
             }
             st.volume = out.and_then(|e| Ok((e.GetMasterVolumeLevelScalar()?, e.GetMute()?.as_bool()))).ok();
+            let loud = |v: &ISimpleAudioVolume| Some(if v.GetMute().ok()?.as_bool() { 0. } else { v.GetMasterVolume().ok()? });
+            st.player = voices.iter().filter_map(loud).reduce(f32::max);
             st.bright = screen(None);
             if all {
                 let list = radios().unwrap_or_default();
@@ -234,8 +267,8 @@ pub const WIDTH: f32 = 340.;
 pub const PAD: f32 = 14.;
 const GAP: f32 = 10.;
 const THICK: f32 = 46.; // of a slider
-const TALL: f32 = 440.; // no page is taller
-const INNER: f32 = WIDTH - PAD * 2.;
+const TALL: f32 = 506.; // no page is taller
+pub const INNER: f32 = WIDTH - PAD * 2.;
 pub const LINE: f32 = 36.; // of the settings
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
@@ -245,6 +278,8 @@ pub enum Hit {
     Previous,
     Toggle,
     Next,
+    Seek, // only in the player
+    Loud, // and this
     Volume,
     Mute,
     Bright,
@@ -253,6 +288,11 @@ pub enum Hit {
     Back,
     Row(usize),
     Choice(usize, usize),
+    Item(usize), // of a list
+    Pill(usize), // the button in it
+    Flip,        // the switch of the page
+    Link(usize),
+    Turn(i32), // the calendar
 }
 pub type Area = (f32, f32, f32, f32);
 
@@ -261,14 +301,28 @@ pub struct Centre {
     pub level: Sheet,
     pub prefs: [u8; SETTINGS.len()],
     pub changed: bool, // the settings, not yet saved
-    pub custom: bool,  // shows its settings
+    pub page: Page,
+    root: bool, // opened by itself, not from the first page
+    pub rows: Vec<Row>,
+    pub top: usize, // the first one in view
+    pub asking: Option<(String, String)>, // the password of this network
+    pub month: i32, // from this one
+    pub asks: Option<Receiver<Ask>>, // for the worker of the lists
+    pub ask: Sender<Ask>,
+    told_page: Page,
+    pub front: HWND, // where the user types
+    quiet: Option<Instant>, // came by a key, does not take the keyboard
+    clicked: Option<(String, Instant)>,
+    swipe: Option<Swipe>,
+    tilted: Instant, // the last push of the touchpad
+    pub old: bool, // the Windows taskbar is wanted
     pub now: State,
     pub shown: [f32; 2], // volume and brightness, easing towards now
     pub hover: Option<Hit>,
     pub media: Option<MediaInfo>,
     pub keys: Option<Sender<MediaKey>>,
     pub orders: Option<Receiver<Order>>, // for the worker
-    order: Sender<Order>,
+    pub order: Sender<Order>,
     drag: Option<Hit>,
     what: usize, // the level shows 0 volume, 1 brightness
     until: Instant,
@@ -278,6 +332,7 @@ pub struct Centre {
     touched: [Option<Instant>; 2], // sliders, switches: what the worker read before is old
     beat: u32,
     pub docked: bool, // the dock is out and shows the time itself
+    pub bare: bool, // no clock either: the wallpaper is to be seen
     clock: HWND,
     told: Option<(String, u8, u32, [i32; 4])>, // what the clock shows: time, place, scale, screen
 }
@@ -311,16 +366,71 @@ fn next(v: f32, step: f32, way: i32) -> f32 {
     let to = if way > 0 { (at + 0.05).floor() + 1. } else { (at - 0.05).ceil() - 1. };
     (to * step / 100.).clamp(0., 1.)
 }
+/// A notification pushed aside, with a held button or two fingers on the touchpad.
+pub struct Swipe {
+    id: String,
+    x: f32,
+    held: Option<f32>, // where it was taken
+    moved: bool,
+    goal: Option<f32>, // where it goes when let go
+    pace: f32,
+    last: Instant,
+}
+impl Swipe {
+    fn new(id: String, held: Option<f32>) -> Self {
+        Self { id, x: 0., held, moved: false, goal: None, pace: 0., last: Instant::now() }
+    }
+}
+pub fn far(x: f32) -> bool {
+    x.abs() > INNER * 0.35
+}
+/// Out, if it was pushed far or fast enough; back otherwise.
+fn rest(x: f32, pace: f32) -> f32 {
+    if far(x) || x.abs() > 20. && pace * x.signum() > 600. { INNER.copysign(x) } else { 0. }
+}
+/// Text from the clipboard.
+pub unsafe fn pasted() -> String {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT};
+    if OpenClipboard(null_mut()) == 0 {
+        return String::new();
+    }
+    let h = GetClipboardData(CF_UNICODETEXT as u32);
+    let p = if h.is_null() { null_mut() } else { GlobalLock(h) }.cast::<u16>();
+    let mut out = String::new();
+    if !p.is_null() {
+        let most = (GlobalSize(h) / 2).min(4096);
+        let text = std::slice::from_raw_parts(p, most);
+        out = String::from_utf16_lossy(text.split(|c| *c == 0).next().unwrap_or_default());
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    out
+}
 impl Centre {
     pub fn new(sheet: Widget, level: Widget) -> Self {
         let (order, orders) = channel();
+        let (ask, asks) = channel();
         let now = Instant::now();
         Self {
             sheet: Sheet::new(sheet, 3.5),
             level: Sheet::new(level, 2.),
             prefs: SETTINGS.map(|s| s.first),
             changed: false,
-            custom: false,
+            page: Page::Main,
+            root: true,
+            rows: vec![],
+            top: 0,
+            asking: None,
+            month: 0,
+            asks: Some(asks),
+            ask,
+            told_page: Page::Main,
+            front: null_mut(),
+            quiet: None,
+            clicked: None,
+            swipe: None,
+            tilted: Instant::now(),
+            old: false,
             now: State::default(),
             shown: [0.; 2],
             hover: None,
@@ -337,6 +447,7 @@ impl Centre {
             touched: [None; 2],
             beat: 0,
             docked: false,
+            bare: false,
             clock: null_mut(),
             told: None,
         }
@@ -357,7 +468,10 @@ impl Centre {
     pub fn layout(&self) -> (Vec<(Hit, Area)>, f32) {
         let mut out = vec![];
         let mut y = PAD;
-        if self.custom {
+        if !matches!(self.page, Page::Main | Page::Custom) {
+            return self.list();
+        }
+        if self.page == Page::Custom {
             out.push((Hit::Back, (PAD, y, INNER, 32.)));
             y += 40.;
             for (i, s) in SETTINGS.iter().enumerate() {
@@ -408,18 +522,93 @@ impl Centre {
         out.push((Hit::Custom, (PAD + half + GAP, y, half, 34.)));
         (out, y + 34. + PAD)
     }
+    /// Which switch the page has.
+    pub fn flip(&self) -> Option<usize> {
+        let k = [Page::Wifi, Page::Blue].iter().position(|p| *p == self.page)?;
+        self.now.on[k].map(|_| k)
+    }
+    /// Rows in view, their height, and how many lie side by side.
+    fn view(&self) -> (usize, f32, usize) {
+        match self.page {
+            Page::Tray => (20, 66., 5),
+            Page::News => (6, 56., 1),
+            _ => (7, 48., 1),
+        }
+    }
+    /// The same for a page with a list or the calendar.
+    fn list(&self) -> (Vec<(Hit, Area)>, f32) {
+        let mut y = PAD;
+        let mut out = vec![(Hit::Back, (PAD, y, INNER - 80., 32.))];
+        if self.flip().is_some() || self.page == Page::News && !self.rows.is_empty() {
+            let w = if self.page == Page::News { 76. } else { 42. };
+            out.push((Hit::Flip, (WIDTH - PAD - w - 4., y + 4., w, 24.)));
+        }
+        if self.page == Page::Date {
+            out.push((Hit::Turn(-1), (WIDTH - PAD - 72., y, 34., 32.)));
+            out.push((Hit::Turn(1), (WIDTH - PAD - 36., y, 34., 32.)));
+            return (out, y + 40. + 26. + 6. * 36. + PAD);
+        }
+        y += 40.;
+        let (most, high, side) = self.view();
+        let seen = self.rows.len().saturating_sub(self.top).min(most);
+        let lines = self.rows.len().min(most).div_ceil(side).max(1) as f32;
+        out.push((Hit::Nothing, (PAD, y, INNER, lines * high + 8.)));
+        for n in 0..seen {
+            let w = (INNER - 8.) / side as f32;
+            let a = (PAD + 4. + (n % side) as f32 * w, y + 4. + (n / side) as f32 * high, w, high);
+            out.push((Hit::Item(self.top + n), a));
+            if let Some(w) = self.pill(self.top + n) {
+                out.push((Hit::Pill(self.top + n), (a.0 + a.2 - w - 8., a.1 + (high - 28.) / 2., w, 28.)));
+            }
+        }
+        y += lines * high + 8. + GAP;
+        let links = self.links().len();
+        for n in 0..links {
+            let w = (INNER - GAP * (links as f32 - 1.)) / links as f32;
+            out.push((Hit::Link(n), (PAD + n as f32 * (w + GAP), y, w, 34.)));
+        }
+        (out, y + 34. + PAD)
+    }
+    /// Width of the button in a row, if it has one.
+    pub fn pill(&self, i: usize) -> Option<f32> {
+        let r = self.rows.get(i)?;
+        match self.page {
+            Page::News => Some(28.),
+            Page::Wifi if r.on => Some(94.),
+            Page::Blue if r.on && r.click == Click::Go => Some(94.),
+            _ => None,
+        }
+    }
+    /// Names of what leads to Windows itself, and where.
+    pub fn links(&self) -> &'static [(&'static str, &'static str, &'static str)] {
+        match self.page {
+            Page::Wifi => &[("Network settings", "Параметры сети", "ms-settings:network")],
+            Page::Blue => &[("Add a device", "Добавить", "ms-settings:bluetooth"), ("Wireless displays", "Экраны", "ms-settings-connectabledevices:devicediscovery")],
+            Page::Lang => &[("Language settings", "Параметры языка", "ms-settings:regionlanguage")],
+            Page::News => &[("Focus assist", "Фокусировка", "ms-settings:quiethours"), ("Action center", "Центр Windows", "ms-actioncenter:")],
+            _ => &[("Windows taskbar", "Панель Windows", "")],
+        }
+    }
     fn at(&self, p: POINT) -> Option<Hit> {
         let (x, y) = self.sheet.inside(p);
         let hit = |a: &Area| x >= a.0 && x < a.0 + a.2 && y >= a.1 && y < a.1 + a.3;
         self.layout().0.iter().rev().find(|(_, a)| hit(a)).map(|(h, _)| *h)
     }
-    /// Opens or closes; the corner is the bottom right one.
-    pub unsafe fn toggle(&mut self, corner: POINT, s: f32) {
+    /// Opens or closes a page; the corner is the bottom right one.
+    pub unsafe fn toggle(&mut self, page: Page, corner: POINT, s: f32) {
         if self.sheet.open {
-            self.sheet.open = false;
+            if self.page == page || page == Page::Main {
+                self.sheet.open = false;
+            } else {
+                self.show(page);
+                self.root = true;
+            }
             return;
         }
-        (self.custom, self.hover, self.drag, self.since) = (false, None, None, Instant::now());
+        (self.hover, self.drag, self.since, self.quiet) = (None, None, Instant::now(), None);
+        self.front = GetForegroundWindow();
+        self.turn(page);
+        self.root = true;
         self.media = SHARED.lock().unwrap().media.clone();
         self.shown = self.goal();
         self.fit(corner, s);
@@ -432,7 +621,7 @@ impl Centre {
     }
     fn fit(&mut self, corner: POINT, s: f32) {
         let h = self.layout().1;
-        let soft = if self.custom { 9. } else { 4.5 }; // the settings are all small text
+        let soft = if self.page != Page::Main { 9. } else { 4.5 }; // the others are all small text
         if self.sheet.soft != soft {
             self.sheet.refocus(soft);
         }
@@ -466,15 +655,62 @@ impl Centre {
                 let hot = self.hover == Some(*hit);
                 match hit {
                     Hit::Nothing => still.push(Bead(*a, 20., 20)),
-                    Hit::Windows | Hit::Custom => still.push(Bead(*a, 17., if hot { 60 } else { 20 })),
+                    Hit::Windows | Hit::Custom | Hit::Link(_) => still.push(Bead(*a, 17., if hot { 60 } else { 20 })),
                     Hit::Volume => moving.push(Bead(fill(*a, self.shown[0]), a.3 / 2., self.white(0))),
                     Hit::Bright => moving.push(Bead(fill(*a, self.shown[1]), a.3 / 2., self.white(1))),
                     _ => (),
                 }
             }
-            let layer = self.sheet.draw(|p| p.under(&all, high, self.custom));
+            let layer = self.sheet.draw(|p| p.under(&all, high, self.page != Page::Main));
             let marks = self.sheet.draw(|p| p.centre(self));
             self.sheet.put(layer, &still, &moving, &marks);
+        }
+    }
+    /// How far aside a row is.
+    pub fn slid(&self, i: usize) -> f32 {
+        self.swipe.as_ref().filter(|w| self.rows.get(i).is_some_and(|r| r.id == w.id)).map_or(0., |w| w.x)
+    }
+    fn discard(&mut self, id: String) {
+        self.rows.retain(|r| r.id != id);
+        self.scroll(0);
+        self.refit();
+        let _ = self.ask.send(Ask::Drop(id));
+    }
+    /// Ends a swipe at once; one that was on its way out is out.
+    fn land(&mut self) {
+        if let Some(w) = self.swipe.take().filter(|w| w.goal.is_some_and(|g| g != 0.)) {
+            self.discard(w.id);
+        }
+    }
+    /// One step of a swipe; true when it moved.
+    unsafe fn glide(&mut self, dt: f32) -> bool {
+        let mut at = zeroed();
+        GetCursorPos(&mut at);
+        let finger = self.sheet.inside(at).0;
+        let Some(w) = &mut self.swipe else { return false };
+        match (w.held, w.goal) {
+            (Some(from), _) => {
+                let x = finger - from;
+                w.moved |= x.abs() > 6.;
+                if !w.moved {
+                    return false;
+                }
+                w.pace += ((x - w.x) / dt.max(0.001) - w.pace) * 0.3;
+                std::mem::replace(&mut w.x, x) != x
+            }
+            (_, None) => {
+                if far(w.x) || w.last.elapsed() > Duration::from_millis(140) {
+                    w.goal = Some(rest(w.x, 0.));
+                }
+                true
+            }
+            (_, Some(goal)) => {
+                w.x += (goal - w.x) * (1. - (-dt * 20.).exp());
+                if (goal - w.x).abs() < 1. {
+                    self.land();
+                }
+                true
+            }
         }
     }
     fn paint_level(&mut self) {
@@ -493,7 +729,8 @@ impl Centre {
     /// it stays for hours while the picture behind it moves.
     unsafe fn tell(&mut self) {
         let place = self.prefs[PLACE];
-        let on = self.prefs[CLOCK] == 1 && !(place == 4 && self.docked) && !bar::fullscreen(bar::screen());
+        let away = self.bare || place == 4 && self.docked || bar::fullscreen(bar::screen());
+        let on = self.prefs[CLOCK] == 1 && !away;
         let mut a: RECT = zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut a as *mut RECT).cast(), 0);
         let s = GetDpiForSystem() as f32 / 96.;
@@ -577,13 +814,20 @@ impl Centre {
             let _ = self.order.send(Order::Volume(v, !m));
         }
     }
-    /// A volume key or the wheel: up, down, or mute.
-    pub unsafe fn key(&mut self, way: i32) {
+    /// The same without the slider: the dock shows it.
+    pub unsafe fn nudge(&mut self, way: i32) {
         let Some((v, _)) = self.now.volume else { return };
         match way {
             0 => self.mute(),
             _ => self.set(0, next(v, [2., 5., 10.][self.prefs[STEP] as usize], way)),
         }
+    }
+    /// A volume key or the wheel: up, down, or mute.
+    pub unsafe fn key(&mut self, way: i32) {
+        if self.now.volume.is_none() {
+            return;
+        }
+        self.nudge(way);
         if !self.sheet.open {
             self.flash(0);
         }
@@ -597,7 +841,7 @@ impl Centre {
         let ours = self.prefs[KEYS] == 1;
         start::LEVELS.store(ours && self.known, Relaxed);
         start::WIN_A.store(self.prefs[WIN_A] == 1, Relaxed);
-        let hidden = self.prefs[PLACE] == 4 && self.docked;
+        let hidden = self.bare || self.prefs[PLACE] == 4 && self.docked;
         if self.beat.is_multiple_of(8) || hidden && self.told.is_some() {
             self.tell();
         }
@@ -639,6 +883,20 @@ impl Centre {
                 self.refit();
             }
         }
+        // ---- the lists
+        let page = if self.sheet.open { self.page } else { Page::Main };
+        if page != self.told_page {
+            self.told_page = page;
+            let _ = self.ask.send(Ask::Look(page));
+        }
+        let mut s = SHARED.lock().unwrap();
+        let rows = (self.sheet.open && s.rows.0 == self.page && page != Page::Main).then(|| std::mem::take(&mut s.rows).1);
+        drop(s);
+        if let Some(rows) = rows.filter(|r| *r != self.rows) {
+            self.rows = rows;
+            self.scroll(0);
+            self.refit();
+        }
         // ---- a slider under the finger
         if let Some(h) = self.drag {
             let mut at = zeroed();
@@ -665,13 +923,16 @@ impl Centre {
                 }
             }
         }
+        moving |= self.glide(dt);
         if fresh || moving {
             self.paint();
             if !self.level.hidden() {
                 self.paint_level();
             }
         }
-        if self.sheet.open && self.since.elapsed() > Duration::from_millis(400) && GetForegroundWindow() != self.window() {
+        if let Some(q) = self.quiet {
+            self.sheet.open &= q.elapsed() < Duration::from_millis(1300);
+        } else if self.sheet.open && self.since.elapsed() > Duration::from_millis(400) && GetForegroundWindow() != self.window() {
             self.sheet.open = false; // the user went elsewhere
         }
         self.level.open &= Instant::now() < self.until;
@@ -682,7 +943,7 @@ impl Centre {
         let hit = self.at(msg.pt);
         match msg.message {
             WM_MOUSEMOVE => {
-                if self.drag.is_none() && hit != self.hover {
+                if self.drag.is_none() && self.swipe.is_none() && hit != self.hover {
                     self.hover = hit;
                     self.paint();
                 }
@@ -692,8 +953,22 @@ impl Centre {
                     self.drag = hit;
                     SetCapture(msg.hwnd);
                 }
+                self.land();
+                if let (Page::News, Some(Hit::Item(i))) = (self.page, self.at(msg.pt)) {
+                    self.swipe = Some(Swipe::new(self.rows[i].id.clone(), Some(self.sheet.inside(msg.pt).0)));
+                    SetCapture(msg.hwnd);
+                }
             }
             WM_LBUTTONUP => {
+                if let Some(w) = self.swipe.as_mut().filter(|w| w.held.is_some()) {
+                    ReleaseCapture();
+                    w.held = None;
+                    if w.moved {
+                        w.goal = Some(rest(w.x, w.pace));
+                        return true;
+                    }
+                    self.swipe = None;
+                }
                 if self.drag.take().is_some() {
                     ReleaseCapture();
                 } else if let Some(h) = hit {
@@ -703,33 +978,147 @@ impl Centre {
             WM_MOUSEWHEEL => {
                 let way = if (msg.wParam >> 16) as i16 > 0 { 1 } else { -1 };
                 match (hit, self.now.bright) {
+                    _ if self.page == Page::Date => self.act(Hit::Turn(-way)),
+                    _ if !matches!(self.page, Page::Main | Page::Custom) => {
+                        self.scroll(-way);
+                        self.hover = self.at(msg.pt);
+                        self.paint();
+                    }
                     (Some(Hit::Bright), Some(b)) => self.set(1, next(b, 5., way)),
                     _ => self.key(way),
                 }
             }
+            WM_MOUSEHWHEEL => {
+                // The pushes that still come after a row left must not take the next one.
+                let new = std::mem::replace(&mut self.tilted, Instant::now()).elapsed() > Duration::from_millis(200);
+                if let (Page::News, Some(Hit::Item(i) | Hit::Pill(i)), true, None) = (self.page, hit, new, &self.swipe) {
+                    self.swipe = Some(Swipe::new(self.rows[i].id.clone(), None));
+                }
+                if let Some(w) = self.swipe.as_mut().filter(|w| w.held.is_none() && w.goal.is_none()) {
+                    w.x -= (msg.wParam >> 16) as i16 as f32 * 0.6;
+                    w.last = Instant::now();
+                }
+            }
             WM_KEYDOWN => match msg.wParam as u16 {
-                VK_ESCAPE if self.custom => self.show(false),
+                VK_ESCAPE if self.asking.is_some() => {
+                    self.asking = None;
+                    self.paint();
+                }
+                VK_ESCAPE if !self.root => self.show(Page::Main),
                 VK_ESCAPE => self.sheet.open = false,
-                VK_UP | VK_RIGHT => self.key(1),
-                VK_DOWN | VK_LEFT => self.key(-1),
+                VK_UP | VK_RIGHT if self.page == Page::Main => self.key(1),
+                VK_DOWN | VK_LEFT if self.page == Page::Main => self.key(-1),
                 _ => return false,
             },
-            WM_RBUTTONUP => (),
+            WM_CHAR => self.typed(msg.wParam as u32),
+            WM_RBUTTONUP => {
+                if let (Page::Tray, Some(Hit::Item(i))) = (self.page, hit) {
+                    lists::poke(&self.rows[i].id, true, false, msg.pt);
+                }
+            }
             _ => return false,
         }
         true
     }
-    pub fn show(&mut self, custom: bool) {
-        (self.custom, self.hover) = (custom, None);
+    /// Another page in the open panel.
+    pub fn show(&mut self, page: Page) {
+        self.turn(page);
+        self.root = false;
         self.refit();
     }
+    fn turn(&mut self, page: Page) {
+        self.land();
+        (self.page, self.hover, self.top, self.asking, self.month) = (page, None, 0, None, 0);
+        self.rows = if page == Page::Lang { unsafe { lists::layouts(self.front) } } else { vec![] };
+    }
+    fn scroll(&mut self, way: i32) {
+        let (most, _, side) = self.view();
+        let last = self.rows.len().saturating_sub(most).next_multiple_of(side);
+        self.top = self.top.saturating_add_signed(way as isize * side as isize).min(last);
+    }
+    /// The password of a network.
+    fn typed(&mut self, ch: u32) {
+        let Some((id, text)) = &mut self.asking else { return };
+        match ch {
+            8 => drop(text.pop()),
+            13 if text.len() >= 8 => {
+                let _ = self.ask.send(Ask::Join(id.clone(), Some(std::mem::take(text))));
+                self.asking = None;
+            }
+            22 => text.extend(unsafe { pasted() }.chars().filter(|c| !c.is_control()).take(63)),
+            _ => text.extend(char::from_u32(ch).filter(|c| !c.is_control())),
+        }
+        if let Some((_, text)) = &mut self.asking {
+            while text.len() > 63 {
+                text.pop();
+            }
+        }
+        self.paint();
+    }
+    pub fn quiet(&self) -> bool {
+        self.sheet.open && self.quiet.is_some()
+    }
+    /// The keyboard goes back to where it was; the panel leaves by itself.
+    pub unsafe fn hush(&mut self, front: HWND) {
+        (self.front, self.quiet) = (front, Some(Instant::now()));
+        self.turn(Page::Lang);
+        SetForegroundWindow(front);
+        self.refit();
+    }
+    pub unsafe fn next_lang(&mut self) {
+        let n = self.rows.len().max(1);
+        let i = (self.rows.iter().position(|r| r.on).map_or(0, |i| i + 1)) % n;
+        self.speak(i);
+        self.quiet = Some(Instant::now());
+    }
+    unsafe fn speak(&mut self, i: usize) {
+        if let Some(r) = self.rows.get(i) {
+            lists::speak(self.front, &r.id);
+        }
+        self.rows.iter_mut().enumerate().for_each(|(n, r)| r.on = n == i);
+        self.paint();
+    }
+    unsafe fn pick(&mut self, i: usize) {
+        let Some(r) = self.rows.get(i).cloned() else { return };
+        match (self.page, r.click) {
+            (Page::Wifi, Click::Password) => self.asking = Some((r.id, String::new())),
+            (Page::Wifi, Click::Elsewhere) => {
+                bar::launch("ms-availablenetworks:");
+                self.sheet.open = false;
+            }
+            (Page::Wifi, Click::Go) => drop(self.ask.send(Ask::Join(r.id, None))),
+            (Page::Blue, Click::Go) if !r.on => drop(self.ask.send(Ask::Blue(r.id, true))),
+            (Page::Lang, _) => {
+                self.speak(i);
+                self.sheet.open = false;
+                SetForegroundWindow(self.front);
+            }
+            (Page::Tray, _) => {
+                let mut at = zeroed();
+                GetCursorPos(&mut at);
+                let limit = Duration::from_millis(GetDoubleClickTime() as u64);
+                let twice = self.clicked.take().is_some_and(|c| c.0 == r.id && c.1.elapsed() < limit);
+                lists::poke(&r.id, false, twice, at);
+                self.clicked = (!twice).then(|| (r.id, Instant::now()));
+            }
+            (Page::News, _) => {
+                let app = r.id.split_once(' ').map_or("", |a| a.1);
+                let known = SHARED.lock().unwrap().apps.iter().any(|p| !app.is_empty() && (p.id == app || p.open.ends_with(app)));
+                bar::launch(&lists::opener(app, known));
+                self.sheet.open = false;
+            }
+            _ => (),
+        }
+    }
     unsafe fn act(&mut self, h: Hit) {
+        let (page, links) = (self.page, self.links());
         let mut open = |page: &str| {
             bar::launch(page);
             self.sheet.open = false;
         };
         match h {
-            Hit::More(k) => return open(["ms-availablenetworks:", "ms-settings:bluetooth", "ms-settings:nightlight"][k]),
+            Hit::More(2) => return open("ms-settings:nightlight"),
+            Hit::More(k) => return self.show([Page::Wifi, Page::Blue][k]),
             Hit::Windows => return open("ms-settings:"),
             Hit::Switch(k) => {
                 let on = self.now.on[k] != Some(true);
@@ -747,8 +1136,31 @@ impl Centre {
                     });
                 }
             }
-            Hit::Custom => return self.show(true),
-            Hit::Back => return self.show(false),
+            Hit::Custom => return self.show(Page::Custom),
+            Hit::Back if self.root => self.sheet.open = false,
+            Hit::Back => return self.show(Page::Main),
+            Hit::Flip => match self.flip() {
+                Some(k) => return self.act(Hit::Switch(k)),
+                None => {
+                    self.rows.clear();
+                    let _ = self.ask.send(Ask::Clear);
+                    return self.refit();
+                }
+            },
+            Hit::Item(i) => self.pick(i),
+            Hit::Pill(i) => {
+                let id = self.rows[i].id.clone();
+                match self.page {
+                    Page::Wifi => drop(self.ask.send(Ask::Leave)),
+                    Page::Blue => drop(self.ask.send(Ask::Blue(id, false))),
+                    _ => return self.discard(id),
+                }
+            }
+            Hit::Link(n) => match (page, links[n].2) {
+                (Page::Tray, _) => (self.old, self.sheet.open) = (true, false),
+                (_, page) => return open(page),
+            },
+            Hit::Turn(by) => self.month = (self.month + by).clamp(-1200, 1200),
             Hit::Row(i) if SETTINGS[i].choices.is_empty() => {
                 self.prefs[i] ^= 1;
                 self.changed = true;
@@ -779,18 +1191,21 @@ impl Centre {
             while s.fade(1.) {}
         }
         self.told = None;
-        self.docked = false;
+        (self.docked, self.bare) = (false, false);
         ShowWindow(self.clock, SW_HIDE);
         start::LEVELS.store(false, Relaxed);
         native(false);
     }
     /// A page over a picture, without touching the desktop.
-    pub fn preview(&mut self, f: &Frame, corner: POINT, s: f32, custom: bool) -> (POINT, i32, Vec<u32>) {
-        self.now = State { volume: Some((0.62, false)), bright: Some(0.4), on: [Some(true), Some(false), Some(true)], network: "Home 5G".into() };
+    pub fn preview(&mut self, f: &Frame, corner: POINT, s: f32, page: Page) -> (POINT, i32, Vec<u32>) {
+        self.now = State { volume: Some((0.62, false)), bright: Some(0.4), on: [Some(true), Some(false), Some(true)], network: "Home 5G".into(), player: None };
         self.shown = self.goal();
         self.media = Data::sample().media;
         self.sheet.open = true;
-        self.custom = custom;
+        (self.page, self.rows, self.root) = (page, lists::sample(page), page != Page::Custom);
+        if page == Page::News {
+            self.swipe = Some(Swipe { x: -120., ..Swipe::new(self.rows[0].id.clone(), None) });
+        }
         self.fit(corner, s);
         self.sheet.over(f);
         self.paint();
@@ -835,8 +1250,11 @@ fn night_light_record() {
 fn pages_fit() {
     let pane = bar::pane;
     let mut c = Centre::new(pane(), pane());
-    for custom in [false, true] {
-        c.custom = custom;
+    for page in [Page::Main, Page::Custom, Page::Wifi, Page::Blue, Page::Tray, Page::Lang, Page::Date, Page::News] {
+        c.page = page;
+        c.rows = vec![Row { on: true, ..Row::default() }; 33];
+        c.scroll(99);
+        assert!(c.top + c.view().0 >= 33, "the end can be reached");
         for bits in 0..64u32 {
             let bit = |i: u32| bits >> i & 1 == 1;
             c.now = State { volume: bit(0).then_some((0.5, false)), bright: bit(1).then_some(0.5), on: [2, 3, 4].map(|i| bit(i).then_some(true)), ..Default::default() };
@@ -866,7 +1284,7 @@ fn paint_speed() {
     }
     let mut c = Centre::new(bar::pane(), bar::pane());
     let f = Frame { px: vec![0xff806040; 1920 * 1080], w: 1920, h: 1080, x: 0, y: 0 };
-    c.preview(&f, POINT { x: 1900, y: 980 }, 1.25, false);
+    c.preview(&f, POINT { x: 1900, y: 980 }, 1.25, Page::Main);
     c.preview_level(&f, 0, 1.25);
     let mut run = |what: &str, paint: fn(&mut Centre)| {
         let t = Instant::now();
@@ -878,4 +1296,24 @@ fn paint_speed() {
     };
     run("panel", Centre::paint);
     run("slider", Centre::paint_level);
+}
+#[test]
+#[ignore = "reads this computer"]
+fn finds_the_players_volume() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let session = windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().unwrap().get().unwrap().GetCurrentSession();
+        let Ok(app) = session.and_then(|s| s.SourceAppUserModelId()) else { return println!("no player") };
+        let programs = shell::Shell::default().programs();
+        let icons = programs.iter().filter(|p| shell::plays(&app.to_string(), &p.id, &p.exe)).count();
+        let all = voices(&app.to_string(), &programs).unwrap();
+        println!("player {app}: {icons} icons, {} voices {:?}", all.len(), all.iter().map(|v| v.GetMasterVolume().unwrap()).collect::<Vec<_>>());
+    }
+}
+#[test]
+fn swipes_leave_or_return() {
+    assert_eq!(rest(-150., 0.), -INNER); // far
+    assert_eq!(rest(40., 900.), INNER); // fast
+    assert_eq!(rest(40., -900.), 0.); // thrown back
+    assert_eq!(rest(-60., 0.), 0.);
 }
